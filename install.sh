@@ -1,7 +1,7 @@
 #!/bin/bash
 set -e
 
-REPO_USER="YOUR_USERNAME"
+REPO_USER="mhdihmd-code"
 REPO_NAME="neco-gre"
 BRANCH="main"
 RAW_URL="https://raw.githubusercontent.com/${REPO_USER}/${REPO_NAME}/${BRANCH}/neco-gre.sh"
