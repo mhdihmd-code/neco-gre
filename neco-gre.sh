@@ -115,7 +115,6 @@ optimize_kernel() {
     qdisc="fq_codel"
   fi
 
-  # Enable RFS table (flow steering across CPU cores) without modifying socket buffers
   if [[ "$role" == "1" ]]; then
     cat <<EOF > "$SYSCTL_PATH"
 # NECO Multi-GRE Clean Performance Config (IRAN)
@@ -139,7 +138,6 @@ EOF
 
   sysctl -p "$SYSCTL_PATH" >/dev/null 2>&1 || true
 
-  # Bypass conntrack for outer GRE packets (reduces latency & CPU load)
   iptables -w -t raw -C PREROUTING -p gre -j NOTRACK 2>/dev/null || \
     iptables -w -t raw -I PREROUTING 1 -p gre -j NOTRACK
   iptables -w -t raw -C OUTPUT -p gre -j NOTRACK 2>/dev/null || \
@@ -182,7 +180,6 @@ remove_tunnel_runtime() {
   local mss=$((MTU - 80))
 
   if [[ "$LOCATION" == "1" ]]; then
-    # Remove all PREROUTING NAT rules tagged with this tunnel name
     iptables-save -t nat 2>/dev/null | grep -E "^-A PREROUTING .*--comment \"?${TUN_NAME}\"?([[:space:]]|$)" | sed 's/^-A /-D /' | while read -r rule; do
       # shellcheck disable=SC2086
       eval "iptables -w -t nat $rule" 2>/dev/null || true
@@ -201,7 +198,6 @@ remove_tunnel_runtime() {
     while iptables -w -t mangle -D FORWARD -o "$TUN_NAME" -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null; do :; done
     while iptables -w -t mangle -D FORWARD -i "$TUN_NAME" -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null; do :; done
 
-    # Clean QoS priority rules
     while iptables -w -t mangle -D FORWARD -i "$TUN_NAME" -m length --length 0:256 -j TOS --set-tos Minimize-Delay 2>/dev/null; do :; done
     while iptables -w -t mangle -D FORWARD -o "$TUN_NAME" -m length --length 0:256 -j TOS --set-tos Minimize-Delay 2>/dev/null; do :; done
   else
@@ -241,13 +237,11 @@ apply_tunnel() {
     iptables -w -C FORWARD -i "$TUN_NAME" -j ACCEPT 2>/dev/null || iptables -w -A FORWARD -i "$TUN_NAME" -j ACCEPT
     iptables -w -C FORWARD -o "$TUN_NAME" -j ACCEPT 2>/dev/null || iptables -w -A FORWARD -o "$TUN_NAME" -j ACCEPT
 
-    # MSS clamping matched to tunnel MTU
     iptables -w -t mangle -C FORWARD -o "$TUN_NAME" -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --set-mss "$mss" 2>/dev/null || \
       iptables -w -t mangle -A FORWARD -o "$TUN_NAME" -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --set-mss "$mss"
     iptables -w -t mangle -C FORWARD -i "$TUN_NAME" -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --set-mss "$mss" 2>/dev/null || \
       iptables -w -t mangle -A FORWARD -i "$TUN_NAME" -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --set-mss "$mss"
 
-    # Prioritize small packets (gaming UDP ticks & TCP ACKs <= 256 bytes)
     iptables -w -t mangle -A FORWARD -i "$TUN_NAME" -m length --length 0:256 -j TOS --set-tos Minimize-Delay 2>/dev/null || true
     iptables -w -t mangle -A FORWARD -o "$TUN_NAME" -m length --length 0:256 -j TOS --set-tos Minimize-Delay 2>/dev/null || true
 
@@ -265,7 +259,6 @@ apply_tunnel() {
     apply_rps "$TUN_NAME"
     sysctl -w "net.ipv4.conf.${TUN_NAME}.rp_filter=0" >/dev/null 2>&1 || true
 
-    # Prioritize small packets (gaming UDP ticks & TCP ACKs <= 256 bytes)
     iptables -w -t mangle -A POSTROUTING -o "$TUN_NAME" -m length --length 0:256 -j TOS --set-tos Minimize-Delay 2>/dev/null || true
 
     iptables -w -C INPUT ! -i NECO+ -p icmp -j DROP 2>/dev/null || \
@@ -823,3 +816,4 @@ while true; do
   echo ""
   read -r -p "Press Enter to continue..." _
 done
+# END OF NECO-GRE
