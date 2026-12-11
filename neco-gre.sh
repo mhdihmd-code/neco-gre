@@ -10,6 +10,8 @@ CONFIG_DIR="/etc/neco-gre"
 CC_CONF="$CONFIG_DIR/cc.conf"
 BIN_PATH="/usr/local/bin/neco-gre"
 SERVICE_PATH="/etc/systemd/system/neco-gre.service"
+WATCHDOG_SERVICE="/etc/systemd/system/neco-watchdog.service"
+WATCHDOG_LOG="/var/log/neco-watchdog.log"
 SYSCTL_PATH="/etc/sysctl.d/99-neco-gre.conf"
 DEFAULT_MTU="1440"
 
@@ -21,12 +23,45 @@ fi
 mkdir -p "$CONFIG_DIR"
 
 get_saved_cc() {
-  local CC_ALGO="bbr"
+  local CC_ALGO="cubic"
   if [[ -f "$CC_CONF" ]]; then
     # shellcheck disable=SC1090
     source "$CC_CONF"
   fi
-  echo "${CC_ALGO:-bbr}"
+  echo "${CC_ALGO:-cubic}"
+}
+
+get_cpu_mask() {
+  local cpus
+  cpus=$(nproc 2>/dev/null || echo 1)
+  awk -v c="$cpus" 'BEGIN {
+    full = int(c / 4); rem = c % 4; out = "";
+    if (rem > 0) out = sprintf("%x", (2^rem) - 1);
+    for (i = 0; i < full; i++) out = out "f";
+    print (out == "" ? "1" : out);
+  }'
+}
+
+human_bytes() {
+  local bytes="${1:-0}"
+  awk -v b="$bytes" 'BEGIN {
+    if (b >= 1073741824) printf "%.1fGB", b/1073741824;
+    else if (b >= 1048576) printf "%.1fMB", b/1048576;
+    else if (b >= 1024) printf "%.0fKB", b/1024;
+    else printf "%dB", b;
+  }'
+}
+
+apply_rps() {
+  local dev="$1"
+  local mask
+  mask=$(get_cpu_mask)
+  for rxq in /sys/class/net/"$dev"/queues/rx-*; do
+    if [[ -d "$rxq" ]]; then
+      echo "$mask" > "$rxq/rps_cpus" 2>/dev/null || true
+      echo 4096 > "$rxq/rps_flow_cnt" 2>/dev/null || true
+    fi
+  done
 }
 
 self_install() {
@@ -80,82 +115,62 @@ optimize_kernel() {
     qdisc="fq_codel"
   fi
 
+  # Enable RFS table (flow steering across CPU cores) without modifying socket buffers
   if [[ "$role" == "1" ]]; then
     cat <<EOF > "$SYSCTL_PATH"
-# NECO Multi-GRE Clean Config (IRAN)
+# NECO Multi-GRE Clean Performance Config (IRAN)
 net.ipv4.ip_forward = 1
 net.ipv4.conf.all.rp_filter = 0
 net.ipv4.conf.default.rp_filter = 0
 net.core.default_qdisc = $qdisc
 net.ipv4.tcp_congestion_control = $cc
+net.core.rps_sock_flow_entries = 32768
 EOF
   else
     cat <<EOF > "$SYSCTL_PATH"
-# NECO Multi-GRE Clean Config (FOREIGN)
+# NECO Multi-GRE Clean Performance Config (FOREIGN)
 net.ipv4.conf.all.rp_filter = 0
 net.ipv4.conf.default.rp_filter = 0
 net.core.default_qdisc = $qdisc
 net.ipv4.tcp_congestion_control = $cc
+net.core.rps_sock_flow_entries = 32768
 EOF
   fi
 
   sysctl -p "$SYSCTL_PATH" >/dev/null 2>&1 || true
+
+  # Bypass conntrack for outer GRE packets (reduces latency & CPU load)
+  iptables -w -t raw -C PREROUTING -p gre -j NOTRACK 2>/dev/null || \
+    iptables -w -t raw -I PREROUTING 1 -p gre -j NOTRACK
+  iptables -w -t raw -C OUTPUT -p gre -j NOTRACK 2>/dev/null || \
+    iptables -w -t raw -I OUTPUT 1 -p gre -j NOTRACK
 }
 
-select_congestion_control() {
-  local cur_cc cur_qdisc avail_cc
-  modprobe tcp_bbr 2>/dev/null || true
-  cur_cc=$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null)
-  cur_qdisc=$(sysctl -n net.core.default_qdisc 2>/dev/null)
-  avail_cc=$(sysctl -n net.ipv4.tcp_available_congestion_control 2>/dev/null)
+apply_port_rules() {
+  local tun_name="$1"
+  local target_ip="$2"
+  local ports_str="$3"
+  local plain_ports=()
 
-  echo -e "\n${CYAN}--- انتخاب الگوریتم کنترل ازدحام (BBR / CUBIC) ---${RESET}"
-  echo -e "وضعیت فعلی سرور: ${GREEN}${cur_cc} + ${cur_qdisc}${RESET}"
-  echo -e "الگوریتم‌های پشتیبانی‌شده در کرنل: ${YELLOW}${avail_cc}${RESET}"
-  echo "-------------------------------------------------------------------"
-  echo -e "${GREEN}1 - BBR + fq (پیشنهادی برای سرعت دانلود بالا و گیم)${RESET}"
-  echo "    • مناسب برای سرور خارج و مسیرهای بین‌المللی دارای پکت‌لاس یا پینگ بالا."
-  echo "    • در زمان افت لحظه‌ای شبکه، سرعت دانلود را ناگهان نصف نمی‌کند و جیتر کمتری دارد."
-  echo ""
-  echo -e "${YELLOW}2 - CUBIC + fq_codel (استاندارد لینوکس / سرورهای مجازی محدود)${RESET}"
-  echo "    • مناسب برای سرورهایی که هسته آن‌ها از BBR پشتیبانی نمی‌کند (مثل OpenVZ/LXC)."
-  echo "    • اگر روی یک سرور خاص با BBR نوسان آپلود یا ناپایداری داشتید، این گزینه پایدارتر است."
-  echo "-------------------------------------------------------------------"
-  read -r -p "یک گزینه را انتخاب کنید (1 یا 2): " CC_CHOICE
-
-  local new_cc=""
-  if [[ "$CC_CHOICE" == "1" ]]; then
-    if ! echo "$avail_cc" | grep -qw "bbr"; then
-      echo -e "${RED}[!] هسته این سرور از BBR پشتیبانی نمی‌کند (احتمالاً مجازی‌سازی OpenVZ/LXC است).${RESET}"
-      echo -e "${YELLOW}[*] گزینه 2 (CUBIC) برای این سرور قابل استفاده است.${RESET}"
-      return
-    fi
-    new_cc="bbr"
-  elif [[ "$CC_CHOICE" == "2" ]]; then
-    new_cc="cubic"
-  else
-    echo -e "${RED}[!] انتخاب نامعتبر است.${RESET}"
-    return
-  fi
-
-  echo "CC_ALGO=\"$new_cc\"" > "$CC_CONF"
-
-  # Detect server role from existing tunnels (default to role 2 if none exist yet)
-  local detected_role="2"
-  shopt -s nullglob
-  for conf in "$CONFIG_DIR"/tun_*.conf; do
-    local LOCATION=""
-    # shellcheck disable=SC1090
-    source "$conf"
-    if [[ "$LOCATION" == "1" ]]; then
-      detected_role="1"
-      break
+  IFS=',' read -ra items <<< "$ports_str"
+  for item in "${items[@]}"; do
+    [[ -z "$item" ]] && continue
+    if [[ "$item" == *">"* ]]; then
+      local in_p="${item%%>*}"
+      local out_p="${item##*>}"
+      iptables -w -t nat -I PREROUTING 1 -p tcp --dport "$in_p" -m comment --comment "$tun_name" -j DNAT --to-destination "${target_ip}:${out_p}"
+      iptables -w -t nat -I PREROUTING 1 -p udp --dport "$in_p" -m comment --comment "$tun_name" -j DNAT --to-destination "${target_ip}:${out_p}"
+    else
+      plain_ports+=("$item")
     fi
   done
-  shopt -u nullglob
 
-  optimize_kernel "$detected_role"
-  echo -e "${GREEN}[+] الگوریتم شبکه با موفقیت روی $(sysctl -n net.ipv4.tcp_congestion_control) + $(sysctl -n net.core.default_qdisc) تنظیم و دائمی شد.${RESET}"
+  if [[ ${#plain_ports[@]} -gt 0 ]]; then
+    local joined
+    joined=$(IFS=','; echo "${plain_ports[*]}")
+    iptables -w -t nat -I PREROUTING 1 -p tcp -m multiport --dports "$joined" -m comment --comment "$tun_name" -j DNAT --to-destination "$target_ip"
+    iptables -w -t nat -I PREROUTING 1 -p udp -m multiport --dports "$joined" -m comment --comment "$tun_name" -j DNAT --to-destination "$target_ip"
+  fi
 }
 
 remove_tunnel_runtime() {
@@ -167,8 +182,11 @@ remove_tunnel_runtime() {
   local mss=$((MTU - 80))
 
   if [[ "$LOCATION" == "1" ]]; then
-    while iptables -w -t nat -D PREROUTING -p tcp -m multiport --dports "$PORTS" -m comment --comment "$TUN_NAME" -j DNAT --to-destination "$IP_LOCAL_FOREIGN" 2>/dev/null; do :; done
-    while iptables -w -t nat -D PREROUTING -p udp -m multiport --dports "$PORTS" -m comment --comment "$TUN_NAME" -j DNAT --to-destination "$IP_LOCAL_FOREIGN" 2>/dev/null; do :; done
+    # Remove all PREROUTING NAT rules tagged with this tunnel name
+    iptables-save -t nat 2>/dev/null | grep -E "^-A PREROUTING .*--comment \"?${TUN_NAME}\"?([[:space:]]|$)" | sed 's/^-A /-D /' | while read -r rule; do
+      # shellcheck disable=SC2086
+      eval "iptables -w -t nat $rule" 2>/dev/null || true
+    done
 
     while iptables -w -t nat -D POSTROUTING -o "$TUN_NAME" -j SNAT --to-source "$IP_LOCAL_IRAN" 2>/dev/null; do :; done
     while iptables -w -t nat -D POSTROUTING -o "$TUN_NAME" -j MASQUERADE 2>/dev/null; do :; done
@@ -182,6 +200,12 @@ remove_tunnel_runtime() {
     while iptables -w -t mangle -D FORWARD -i "$TUN_NAME" -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --set-mss 1360 2>/dev/null; do :; done
     while iptables -w -t mangle -D FORWARD -o "$TUN_NAME" -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null; do :; done
     while iptables -w -t mangle -D FORWARD -i "$TUN_NAME" -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null; do :; done
+
+    # Clean QoS priority rules
+    while iptables -w -t mangle -D FORWARD -i "$TUN_NAME" -m length --length 0:256 -j TOS --set-tos Minimize-Delay 2>/dev/null; do :; done
+    while iptables -w -t mangle -D FORWARD -o "$TUN_NAME" -m length --length 0:256 -j TOS --set-tos Minimize-Delay 2>/dev/null; do :; done
+  else
+    while iptables -w -t mangle -D POSTROUTING -o "$TUN_NAME" -m length --length 0:256 -j TOS --set-tos Minimize-Delay 2>/dev/null; do :; done
   fi
 
   tc qdisc del dev "$TUN_NAME" root 2>/dev/null || true
@@ -208,6 +232,7 @@ apply_tunnel() {
     ip addr add "${IP_LOCAL_IRAN}/30" dev "$TUN_NAME"
 
     optimize_kernel "1"
+    apply_rps "$TUN_NAME"
     sysctl -w "net.ipv4.conf.${TUN_NAME}.rp_filter=0" >/dev/null 2>&1 || true
 
     iptables -w -C FORWARD -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT 2>/dev/null || \
@@ -216,16 +241,17 @@ apply_tunnel() {
     iptables -w -C FORWARD -i "$TUN_NAME" -j ACCEPT 2>/dev/null || iptables -w -A FORWARD -i "$TUN_NAME" -j ACCEPT
     iptables -w -C FORWARD -o "$TUN_NAME" -j ACCEPT 2>/dev/null || iptables -w -A FORWARD -o "$TUN_NAME" -j ACCEPT
 
+    # MSS clamping matched to tunnel MTU
     iptables -w -t mangle -C FORWARD -o "$TUN_NAME" -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --set-mss "$mss" 2>/dev/null || \
       iptables -w -t mangle -A FORWARD -o "$TUN_NAME" -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --set-mss "$mss"
     iptables -w -t mangle -C FORWARD -i "$TUN_NAME" -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --set-mss "$mss" 2>/dev/null || \
       iptables -w -t mangle -A FORWARD -i "$TUN_NAME" -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --set-mss "$mss"
 
-    iptables -w -t nat -C PREROUTING -p tcp -m multiport --dports "$PORTS" -m comment --comment "$TUN_NAME" -j DNAT --to-destination "$IP_LOCAL_FOREIGN" 2>/dev/null || \
-      iptables -w -t nat -I PREROUTING 1 -p tcp -m multiport --dports "$PORTS" -m comment --comment "$TUN_NAME" -j DNAT --to-destination "$IP_LOCAL_FOREIGN"
+    # Prioritize small packets (gaming UDP ticks & TCP ACKs <= 256 bytes)
+    iptables -w -t mangle -A FORWARD -i "$TUN_NAME" -m length --length 0:256 -j TOS --set-tos Minimize-Delay 2>/dev/null || true
+    iptables -w -t mangle -A FORWARD -o "$TUN_NAME" -m length --length 0:256 -j TOS --set-tos Minimize-Delay 2>/dev/null || true
 
-    iptables -w -t nat -C PREROUTING -p udp -m multiport --dports "$PORTS" -m comment --comment "$TUN_NAME" -j DNAT --to-destination "$IP_LOCAL_FOREIGN" 2>/dev/null || \
-      iptables -w -t nat -I PREROUTING 1 -p udp -m multiport --dports "$PORTS" -m comment --comment "$TUN_NAME" -j DNAT --to-destination "$IP_LOCAL_FOREIGN"
+    apply_port_rules "$TUN_NAME" "$IP_LOCAL_FOREIGN" "$PORTS"
 
     iptables -w -t nat -C POSTROUTING -o "$TUN_NAME" -j SNAT --to-source "$IP_LOCAL_IRAN" 2>/dev/null || \
       iptables -w -t nat -A POSTROUTING -o "$TUN_NAME" -j SNAT --to-source "$IP_LOCAL_IRAN"
@@ -236,7 +262,11 @@ apply_tunnel() {
     ip addr add "${IP_LOCAL_FOREIGN}/30" dev "$TUN_NAME"
 
     optimize_kernel "2"
+    apply_rps "$TUN_NAME"
     sysctl -w "net.ipv4.conf.${TUN_NAME}.rp_filter=0" >/dev/null 2>&1 || true
+
+    # Prioritize small packets (gaming UDP ticks & TCP ACKs <= 256 bytes)
+    iptables -w -t mangle -A POSTROUTING -o "$TUN_NAME" -m length --length 0:256 -j TOS --set-tos Minimize-Delay 2>/dev/null || true
 
     iptables -w -C INPUT ! -i NECO+ -p icmp -j DROP 2>/dev/null || \
       iptables -w -A INPUT ! -i NECO+ -p icmp -j DROP
@@ -258,6 +288,142 @@ restore_all() {
   for conf in "${files[@]}"; do
     apply_tunnel "$conf"
   done
+}
+
+watchdog_loop() {
+  while true; do
+    shopt -s nullglob
+    local files=("$CONFIG_DIR"/tun_*.conf)
+    shopt -u nullglob
+
+    for conf in "${files[@]}"; do
+      local TUN_ID="" TUN_NAME="" LOCATION="" IP_LOCAL_IRAN="" IP_LOCAL_FOREIGN=""
+      # shellcheck disable=SC1090
+      source "$conf"
+
+      local target_ip
+      if [[ "$LOCATION" == "1" ]]; then
+        target_ip="$IP_LOCAL_FOREIGN"
+      else
+        target_ip="$IP_LOCAL_IRAN"
+      fi
+
+      if ! ip link show "$TUN_NAME" >/dev/null 2>&1 || ! ping -I "$TUN_NAME" -c 3 -W 2 "$target_ip" >/dev/null 2>&1; then
+        echo "[$(date '+%Y-%m-%d %H:%M:%S')] $TUN_NAME unresponsive ($target_ip). Rebuilding tunnel..." >> "$WATCHDOG_LOG"
+        apply_tunnel "$conf" >/dev/null 2>&1
+      fi
+    done
+
+    sleep 60
+  done
+}
+
+manage_watchdog() {
+  local status_txt
+  if systemctl is-active --quiet neco-watchdog.service 2>/dev/null; then
+    status_txt="${GREEN}فعال (ACTIVE)${RESET}"
+  else
+    status_txt="${RED}غیرفعال (INACTIVE)${RESET}"
+  fi
+
+  echo -e "\n${CYAN}--- نگهبان خودکار اتصال (Auto-Heal Watchdog) ---${RESET}"
+  echo -e "وضعیت فعلی: $status_txt"
+  echo "این سرویس هر ۶۰ ثانیه پینگ داخلی تانل‌ها را بررسی می‌کند و در صورت فریز شدن یا قطعی،"
+  echo "همان تانل را بدون نیاز به دخالت دستی بازسازی می‌کند."
+  echo "-------------------------------------------------------------------"
+  echo "1 - فعال‌سازی و دائمی کردن Watchdog"
+  echo "2 - غیرفعال‌سازی Watchdog"
+  echo "3 - مشاهده گزارش قطعی‌ها و بازیابی‌ها (Log)"
+  echo "0 - بازگشت"
+  read -r -p "یک گزینه را انتخاب کنید: " WD_CHOICE
+
+  case "$WD_CHOICE" in
+    1)
+      cat <<EOF > "$WATCHDOG_SERVICE"
+[Unit]
+Description=NECO GRE Auto-Heal Watchdog
+After=network-online.target neco-gre.service
+
+[Service]
+Type=simple
+ExecStart=$BIN_PATH --watchdog
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target
+EOF
+      systemctl daemon-reload
+      systemctl enable --now neco-watchdog.service >/dev/null 2>&1
+      echo -e "${GREEN}[+] نگهبان خودکار اتصال فعال شد.${RESET}"
+      ;;
+    2)
+      systemctl disable --now neco-watchdog.service >/dev/null 2>&1 || true
+      echo -e "${YELLOW}[*] نگهبان خودکار اتصال غیرفعال شد.${RESET}"
+      ;;
+    3)
+      if [[ -f "$WATCHDOG_LOG" ]]; then
+        echo -e "\n${CYAN}--- آخرین ۲۰ رویداد Watchdog ---${RESET}"
+        tail -n 20 "$WATCHDOG_LOG"
+      else
+        echo -e "${YELLOW}هنوز هیچ قطعی یا بازیابی ثبت نشده است.${RESET}"
+      fi
+      ;;
+    *) ;;
+  esac
+}
+
+select_congestion_control() {
+  local cur_cc cur_qdisc avail_cc
+  modprobe tcp_bbr 2>/dev/null || true
+  cur_cc=$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null)
+  cur_qdisc=$(sysctl -n net.core.default_qdisc 2>/dev/null)
+  avail_cc=$(sysctl -n net.ipv4.tcp_available_congestion_control 2>/dev/null)
+
+  echo -e "\n${CYAN}--- انتخاب الگوریتم کنترل ازدحام (CUBIC / BBR) ---${RESET}"
+  echo -e "وضعیت فعلی سرور: ${GREEN}${cur_cc} + ${cur_qdisc}${RESET}"
+  echo -e "الگوریتم‌های پشتیبانی‌شده در کرنل: ${YELLOW}${avail_cc}${RESET}"
+  echo "-------------------------------------------------------------------"
+  echo -e "${GREEN}1 - CUBIC + fq_codel (پیش‌فرض و پیشنهادی برای پایداری و سرعت واقعی)${RESET}"
+  echo "    • سازگارترین حالت با اینترنت موبایل ایران و خطوط دارای محدودکننده سرعت."
+  echo "    • جلوگیری از نوسان سرعت دانلود و آپلود و قابل اجرا روی تمام سرورها."
+  echo ""
+  echo -e "${YELLOW}2 - BBR + fq (مناسب برای مسیرهای بین‌المللی دارای پکت‌لاس)${RESET}"
+  echo "    • مناسب برای سرور خارج در مسیرهای دارای پکت‌لاس که هسته آن‌ها از BBR پشتیبانی می‌کند."
+  echo "-------------------------------------------------------------------"
+  read -r -p "یک گزینه را انتخاب کنید (1 یا 2): " CC_CHOICE
+
+  local new_cc=""
+  if [[ "$CC_CHOICE" == "1" ]]; then
+    new_cc="cubic"
+  elif [[ "$CC_CHOICE" == "2" ]]; then
+    if ! echo "$avail_cc" | grep -qw "bbr"; then
+      echo -e "${RED}[!] هسته این سرور از BBR پشتیبانی نمی‌کند (احتمالاً مجازی‌سازی OpenVZ/LXC است).${RESET}"
+      return
+    fi
+    new_cc="bbr"
+  else
+    echo -e "${RED}[!] انتخاب نامعتبر است.${RESET}"
+    return
+  fi
+
+  echo "CC_ALGO=\"$new_cc\"" > "$CC_CONF"
+
+  local detected_role="2"
+  shopt -s nullglob
+  for conf in "$CONFIG_DIR"/tun_*.conf; do
+    local LOCATION=""
+    # shellcheck disable=SC1090
+    source "$conf"
+    if [[ "$LOCATION" == "1" ]]; then
+      detected_role="1"
+      break
+    fi
+  done
+  shopt -u nullglob
+
+  optimize_kernel "$detected_role"
+  echo -e "${GREEN}[+] الگوریتم شبکه با موفقیت روی $(sysctl -n net.ipv4.tcp_congestion_control) + $(sysctl -n net.core.default_qdisc) تنظیم و دائمی شد.${RESET}"
 }
 
 add_tunnel() {
@@ -301,7 +467,8 @@ add_tunnel() {
 
   local PORTS=""
   if [[ "$LOCATION" == "1" ]]; then
-    read -r -p "Enter ports to forward (e.g. 443 or 443,8443 or 2000:3000): " PORTS
+    echo -e "${YELLOW}Tip: You can enter standard ports (443,8443,2000:3000) or mapped ports (9091>443)${RESET}"
+    read -r -p "Enter ports to forward: " PORTS
     PORTS="${PORTS// /}"
     PORTS="${PORTS//-/:}"
     if [[ -z "$PORTS" ]]; then
@@ -328,7 +495,7 @@ EOF
 
   if apply_tunnel "$conf"; then
     setup_systemd
-    echo -e "${GREEN}[+] Tunnel $TUN_NAME created & saved permanently!${RESET}"
+    echo -e "${GREEN}[+] Tunnel $TUN_NAME created, optimized & saved permanently!${RESET}"
     if [[ "$LOCATION" == "1" ]]; then
       echo -e "${YELLOW}    Local: $IP_LOCAL_IRAN  <->  Remote: $IP_LOCAL_FOREIGN | MTU: $MTU | Ports: $PORTS${RESET}"
     else
@@ -351,8 +518,8 @@ list_tunnels() {
     return 1
   fi
 
-  printf "%-4s %-10s %-8s %-16s %-14s %-6s %-16s %-8s\n" "ID" "NAME" "ROLE" "PEER IP" "LOCAL TUN" "MTU" "PORTS" "STATUS"
-  echo "--------------------------------------------------------------------------------------------"
+  printf "%-4s %-9s %-8s %-16s %-13s %-5s %-16s %-15s %-6s\n" "ID" "NAME" "ROLE" "PEER IP" "LOCAL TUN" "MTU" "PORTS" "TRAFFIC(RX/TX)" "STATUS"
+  echo "-------------------------------------------------------------------------------------------------------"
 
   for conf in "${files[@]}"; do
     local TUN_ID="" TUN_NAME="" LOCATION="" IP_IRAN="" IP_FOREIGN="" IP_LOCAL_IRAN="" IP_LOCAL_FOREIGN="" PORTS="" MTU=""
@@ -360,7 +527,7 @@ list_tunnels() {
     source "$conf"
     MTU="${MTU:-$DEFAULT_MTU}"
 
-    local role peer_ip local_tun ports_disp status
+    local role peer_ip local_tun ports_disp status traffic_disp
     if [[ "$LOCATION" == "1" ]]; then
       role="IRAN"
       peer_ip="$IP_FOREIGN"
@@ -375,11 +542,16 @@ list_tunnels() {
 
     if ip link show "$TUN_NAME" >/dev/null 2>&1; then
       status="${GREEN}UP${RESET}"
+      local rx_b tx_b
+      rx_b=$(cat "/sys/class/net/${TUN_NAME}/statistics/rx_bytes" 2>/dev/null || echo 0)
+      tx_b=$(cat "/sys/class/net/${TUN_NAME}/statistics/tx_bytes" 2>/dev/null || echo 0)
+      traffic_disp="$(human_bytes "$rx_b")/$(human_bytes "$tx_b")"
     else
       status="${RED}DOWN${RESET}"
+      traffic_disp="-"
     fi
 
-    printf "%-4s %-10s %-8s %-16s %-14s %-6s %-16s %b\n" "$TUN_ID" "$TUN_NAME" "$role" "$peer_ip" "$local_tun" "$MTU" "$ports_disp" "$status"
+    printf "%-4s %-9s %-8s %-16s %-13s %-5s %-16s %-15s %b\n" "$TUN_ID" "$TUN_NAME" "$role" "$peer_ip" "$local_tun" "$MTU" "$ports_disp" "$traffic_disp" "$status"
   done
   return 0
 }
@@ -405,138 +577,6 @@ edit_ports() {
   fi
 
   echo -e "Current ports for ${CYAN}$TUN_NAME${RESET}: ${YELLOW}$PORTS${RESET}"
-  read -r -p "Enter NEW full port list (e.g. 443,8443,2000:3000): " NEW_PORTS
-  NEW_PORTS="${NEW_PORTS// /}"
-  NEW_PORTS="${NEW_PORTS//-/:}"
-
-  if [[ -z "$NEW_PORTS" ]]; then
-    echo -e "${RED}[!] Ports cannot be empty.${RESET}"
-    return
-  fi
-
-  remove_tunnel_runtime "$conf"
-  sed -i "s|^PORTS=.*|PORTS=\"$NEW_PORTS\"|" "$conf"
-
-  if apply_tunnel "$conf"; then
-    echo -e "${GREEN}[+] Ports updated for $TUN_NAME -> $NEW_PORTS${RESET}"
-  else
-    echo -e "${RED}[!] Failed to reapply tunnel $TUN_NAME.${RESET}"
-  fi
-}
-
-delete_tunnel() {
-  list_tunnels || return
-  echo ""
-  read -r -p "Enter Tunnel ID to delete: " TUN_ID
-  local conf="$CONFIG_DIR/tun_${TUN_ID}.conf"
-
-  if [[ ! -f "$conf" ]]; then
-    echo -e "${RED}[!] Tunnel ID $TUN_ID not found.${RESET}"
-    return
-  fi
-
-  remove_tunnel_runtime "$conf"
-  rm -f "$conf"
-  echo -e "${GREEN}[+] Tunnel NECO-${TUN_ID} and its iptables rules were removed permanently.${RESET}"
-}
-
-test_tunnel() {
-  list_tunnels || return
-  echo ""
-  read -r -p "Enter Tunnel ID to test: " TUN_ID
-  local conf="$CONFIG_DIR/tun_${TUN_ID}.conf"
-
-  if [[ ! -f "$conf" ]]; then
-    echo -e "${RED}[!] Tunnel ID $TUN_ID not found.${RESET}"
-    return
-  fi
-
-  local LOCATION="" IP_LOCAL_IRAN="" IP_LOCAL_FOREIGN="" TUN_NAME=""
-  # shellcheck disable=SC1090
-  source "$conf"
-
-  local target_ip
-  if [[ "$LOCATION" == "1" ]]; then
-    target_ip="$IP_LOCAL_FOREIGN"
-  else
-    target_ip="$IP_LOCAL_IRAN"
-  fi
-
-  echo -e "${YELLOW}[*] Pinging peer internal IP ($target_ip) via $TUN_NAME...${RESET}"
-  if ping -c 3 -W 2 "$target_ip"; then
-    echo -e "${GREEN}[+] Tunnel $TUN_NAME is reachable!${RESET}"
-  else
-    echo -e "${RED}[!] Ping failed. Check that NECO-${TUN_ID} is also set up on the peer server and GRE is not blocked.${RESET}"
-  fi
-}
-
-check_status() {
-  echo -e "\n${CYAN}--- Kernel & Tunnel Status ---${RESET}"
-  echo -e "IP Forwarding:      ${GREEN}$(sysctl -n net.ipv4.ip_forward 2>/dev/null)${RESET}"
-  echo -e "TCP Congestion:     ${GREEN}$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null)${RESET}"
-  echo -e "Default Qdisc:      ${GREEN}$(sysctl -n net.core.default_qdisc 2>/dev/null)${RESET}"
-  echo -e "TCP Write Buffer:   ${GREEN}$(sysctl -n net.ipv4.tcp_wmem 2>/dev/null)${RESET}"
-  echo -e "TCP Read Buffer:    ${GREEN}$(sysctl -n net.ipv4.tcp_rmem 2>/dev/null)${RESET}"
-  echo ""
-  echo -e "${CYAN}Active NECO Interfaces:${RESET}"
-  shopt -s nullglob
-  local found=0
-  for conf in "$CONFIG_DIR"/tun_*.conf; do
-    local TUN_NAME=""
-    # shellcheck disable=SC1090
-    source "$conf"
-    if ip link show "$TUN_NAME" >/dev/null 2>&1; then
-      found=1
-      local cur_mtu
-      cur_mtu=$(ip -o link show "$TUN_NAME" | awk '{for(i=1;i<=NF;i++) if($i=="mtu") print $(i+1)}')
-      echo -e "  ${YELLOW}${TUN_NAME}${RESET} -> MTU: ${GREEN}${cur_mtu}${RESET}"
-    fi
-  done
-  shopt -u nullglob
-  if [[ "$found" -eq 0 ]]; then
-    echo -e "  ${YELLOW}No active NECO interfaces found.${RESET}"
-  fi
-}
-
-if [[ "$1" == "--restore" ]]; then
-  restore_all
-  exit 0
-fi
-
-self_install
-setup_systemd
-
-while true; do
-  ACTIVE_CC=$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null | tr '[:lower:]' '[:upper:]')
-  echo -e "${CYAN}"
-  echo "========================================="
-  echo "        NECO Multi-GRE Manager"
-  echo "========================================="
-  echo -e "${RESET}"
-  echo "1 - Add New Tunnel (Auto-Persistent)"
-  echo "2 - List Tunnels & Status"
-  echo "3 - Edit Tunnel Ports (IRAN)"
-  echo "4 - Test Tunnel Connection"
-  echo "5 - Restart / Reapply All Tunnels"
-  echo "6 - Delete a Tunnel"
-  echo "7 - Check Kernel & Tunnel Status"
-  echo -e "8 - Switch BBR / CUBIC ${YELLOW}[Active: ${ACTIVE_CC}]${RESET}"
-  echo "0 - Exit"
-  echo ""
-  read -r -p "Select an option: " CHOICE
-
-  case "$CHOICE" in
-    1) add_tunnel ;;
-    2) list_tunnels ;;
-    3) edit_ports ;;
-    4) test_tunnel ;;
-    5) restore_all && echo -e "${GREEN}[+] All saved tunnels reapplied.${RESET}" ;;
-    6) delete_tunnel ;;
-    7) check_status ;;
-    8) select_congestion_control ;;
-    0) exit 0 ;;
-    *) echo -e "${RED}[!] Invalid option.${RESET}" ;;
-  esac
-  echo ""
-  read -r -p "Press Enter to continue..." _
-done
+  echo -e "${YELLOW}Format: 443,8443,2000:3000 or mapped 9091>443${RESET}"
+  read -r -p "Enter NEW full port list: " NEW_PORTS
+  NEW_PO
