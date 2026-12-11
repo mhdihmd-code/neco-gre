@@ -53,48 +53,57 @@ optimize_kernel() {
   local role="$1"
   local main_if def_route
 
-  # Remove temporary manual burst file if present to avoid duplicates
   rm -f /etc/sysctl.d/99-z-neco-burst.conf
-
   main_if=$(ip -4 route show default | awk '/default/ {print $5; exit}')
 
   if [[ "$role" == "1" ]]; then
-    # IRAN server (High-throughput Forwarder / NAT)
+    # IRAN server (Uncapped High-Throughput Forwarder / NAT)
     modprobe nf_conntrack 2>/dev/null || true
     cat <<EOF > "$SYSCTL_PATH"
-# NECO Multi-GRE Optimizations (IRAN Forwarder)
+# NECO Multi-GRE Uncapped Optimizations (IRAN Forwarder)
 net.ipv4.ip_forward = 1
 net.ipv4.conf.all.rp_filter = 0
 net.ipv4.conf.default.rp_filter = 0
 net.core.default_qdisc = fq_codel
-net.core.netdev_max_backlog = 16384
-net.core.rmem_default = 1048576
-net.core.wmem_default = 1048576
-net.core.rmem_max = 16777216
-net.core.wmem_max = 16777216
-net.netfilter.nf_conntrack_max = 262144
+net.core.netdev_max_backlog = 65536
+net.core.netdev_budget = 600
+net.core.rmem_default = 524288
+net.core.wmem_default = 524288
+net.core.rmem_max = 33554432
+net.core.wmem_max = 33554432
+net.ipv4.tcp_no_metrics_save = 1
+net.netfilter.nf_conntrack_max = 1048576
 EOF
     sysctl -p "$SYSCTL_PATH" >/dev/null 2>&1 || true
 
     if [[ -n "$main_if" ]]; then
+      ip link set dev "$main_if" txqueuelen 5000 2>/dev/null || true
       tc qdisc replace dev "$main_if" root fq_codel 2>/dev/null || true
     fi
 
   elif [[ "$role" == "2" ]]; then
-    # FOREIGN server (TCP Endpoint with BBR + Instant Burst)
+    # FOREIGN server (Uncapped Symmetric Download & Upload Endpoint)
     modprobe tcp_bbr 2>/dev/null || true
     cat <<EOF > "$SYSCTL_PATH"
-# NECO Multi-GRE Optimizations (FOREIGN Endpoint)
+# NECO Multi-GRE Uncapped Optimizations (FOREIGN Endpoint)
 net.ipv4.conf.all.rp_filter = 0
 net.ipv4.conf.default.rp_filter = 0
 net.core.default_qdisc = fq
 net.ipv4.tcp_congestion_control = bbr
-net.core.rmem_default = 1048576
-net.core.wmem_default = 1048576
-net.core.rmem_max = 16777216
-net.core.wmem_max = 16777216
-net.ipv4.tcp_rmem = 4096 1048576 16777216
-net.ipv4.tcp_wmem = 4096 1048576 16777216
+net.core.netdev_max_backlog = 65536
+net.core.netdev_budget = 600
+net.core.somaxconn = 65535
+net.ipv4.tcp_max_syn_backlog = 65535
+net.core.rmem_default = 524288
+net.core.wmem_default = 524288
+net.core.rmem_max = 33554432
+net.core.wmem_max = 33554432
+net.ipv4.tcp_rmem = 4096 524288 33554432
+net.ipv4.tcp_wmem = 4096 524288 33554432
+net.ipv4.tcp_window_scaling = 1
+net.ipv4.tcp_sack = 1
+net.ipv4.tcp_timestamps = 1
+net.ipv4.tcp_no_metrics_save = 1
 net.ipv4.tcp_notsent_lowat = 131072
 net.ipv4.tcp_mtu_probing = 1
 net.ipv4.tcp_fastopen = 3
@@ -103,6 +112,7 @@ EOF
     sysctl -p "$SYSCTL_PATH" >/dev/null 2>&1 || true
 
     if [[ -n "$main_if" ]]; then
+      ip link set dev "$main_if" txqueuelen 5000 2>/dev/null || true
       tc qdisc replace dev "$main_if" root fq 2>/dev/null || true
     fi
 
@@ -119,25 +129,28 @@ remove_tunnel_runtime() {
   local TUN_ID="" TUN_NAME="" LOCATION="" IP_IRAN="" IP_FOREIGN="" IP_LOCAL_IRAN="" IP_LOCAL_FOREIGN="" PORTS="" MTU=""
   # shellcheck disable=SC1090
   source "$conf"
+  MTU="${MTU:-$DEFAULT_MTU}"
+  local mss=$((MTU - 80))
 
   if [[ "$LOCATION" == "1" ]]; then
     while iptables -w -t nat -D PREROUTING -p tcp -m multiport --dports "$PORTS" -m comment --comment "$TUN_NAME" -j DNAT --to-destination "$IP_LOCAL_FOREIGN" 2>/dev/null; do :; done
     while iptables -w -t nat -D PREROUTING -p udp -m multiport --dports "$PORTS" -m comment --comment "$TUN_NAME" -j DNAT --to-destination "$IP_LOCAL_FOREIGN" 2>/dev/null; do :; done
 
-    # Clean both SNAT and legacy MASQUERADE rules
     while iptables -w -t nat -D POSTROUTING -o "$TUN_NAME" -j SNAT --to-source "$IP_LOCAL_IRAN" 2>/dev/null; do :; done
     while iptables -w -t nat -D POSTROUTING -o "$TUN_NAME" -j MASQUERADE 2>/dev/null; do :; done
 
     while iptables -w -D FORWARD -i "$TUN_NAME" -j ACCEPT 2>/dev/null; do :; done
     while iptables -w -D FORWARD -o "$TUN_NAME" -j ACCEPT 2>/dev/null; do :; done
 
-    # Clean both PMTU clamp and legacy fixed MSS rules
-    while iptables -w -t mangle -D FORWARD -o "$TUN_NAME" -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null; do :; done
-    while iptables -w -t mangle -D FORWARD -i "$TUN_NAME" -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null; do :; done
+    while iptables -w -t mangle -D FORWARD -o "$TUN_NAME" -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --set-mss "$mss" 2>/dev/null; do :; done
+    while iptables -w -t mangle -D FORWARD -i "$TUN_NAME" -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --set-mss "$mss" 2>/dev/null; do :; done
     while iptables -w -t mangle -D FORWARD -o "$TUN_NAME" -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --set-mss 1360 2>/dev/null; do :; done
     while iptables -w -t mangle -D FORWARD -i "$TUN_NAME" -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --set-mss 1360 2>/dev/null; do :; done
+    while iptables -w -t mangle -D FORWARD -o "$TUN_NAME" -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null; do :; done
+    while iptables -w -t mangle -D FORWARD -i "$TUN_NAME" -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null; do :; done
   fi
 
+  tc qdisc del dev "$TUN_NAME" root 2>/dev/null || true
   ip link set "$TUN_NAME" down 2>/dev/null || true
   ip tunnel del "$TUN_NAME" 2>/dev/null || true
 }
@@ -148,35 +161,35 @@ apply_tunnel() {
   # shellcheck disable=SC1090
   source "$conf"
   MTU="${MTU:-$DEFAULT_MTU}"
+  local mss=$((MTU - 80))
 
   modprobe ip_gre 2>/dev/null || true
-
-  # Remove any previous runtime state or legacy rules before applying
   remove_tunnel_runtime "$conf"
 
   iptables -w -C INPUT -p gre -j ACCEPT 2>/dev/null || iptables -w -I INPUT -p gre -j ACCEPT
 
   if [[ "$LOCATION" == "1" ]]; then
     ip tunnel add "$TUN_NAME" mode gre local "$IP_IRAN" remote "$IP_FOREIGN" ttl 255 key "$TUN_ID" || return 1
-    ip link set "$TUN_NAME" mtu "$MTU" txqueuelen 1000 up
+    ip link set "$TUN_NAME" mtu "$MTU" txqueuelen 5000 up
     ip addr add "${IP_LOCAL_IRAN}/30" dev "$TUN_NAME"
+
+    # Keep virtual tunnel on native noqueue to avoid double-queuing bottlenecks
+    tc qdisc del dev "$TUN_NAME" root 2>/dev/null || true
 
     optimize_kernel "1"
     sysctl -w "net.ipv4.conf.${TUN_NAME}.rp_filter=0" >/dev/null 2>&1 || true
-    tc qdisc replace dev "$TUN_NAME" root fq_codel 2>/dev/null || true
 
-    # Fast-path established connections in FORWARD
     iptables -w -C FORWARD -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT 2>/dev/null || \
       iptables -w -I FORWARD 1 -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
 
     iptables -w -C FORWARD -i "$TUN_NAME" -j ACCEPT 2>/dev/null || iptables -w -A FORWARD -i "$TUN_NAME" -j ACCEPT
     iptables -w -C FORWARD -o "$TUN_NAME" -j ACCEPT 2>/dev/null || iptables -w -A FORWARD -o "$TUN_NAME" -j ACCEPT
 
-    # Dynamic PMTU clamping for maximum payload without fragmentation
-    iptables -w -t mangle -C FORWARD -o "$TUN_NAME" -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null || \
-      iptables -w -t mangle -A FORWARD -o "$TUN_NAME" -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu
-    iptables -w -t mangle -C FORWARD -i "$TUN_NAME" -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null || \
-      iptables -w -t mangle -A FORWARD -i "$TUN_NAME" -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu
+    # Explicit symmetric MSS clamping prevents upload/download fragmentation drops
+    iptables -w -t mangle -C FORWARD -o "$TUN_NAME" -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --set-mss "$mss" 2>/dev/null || \
+      iptables -w -t mangle -A FORWARD -o "$TUN_NAME" -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --set-mss "$mss"
+    iptables -w -t mangle -C FORWARD -i "$TUN_NAME" -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --set-mss "$mss" 2>/dev/null || \
+      iptables -w -t mangle -A FORWARD -i "$TUN_NAME" -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --set-mss "$mss"
 
     iptables -w -t nat -C PREROUTING -p tcp -m multiport --dports "$PORTS" -m comment --comment "$TUN_NAME" -j DNAT --to-destination "$IP_LOCAL_FOREIGN" 2>/dev/null || \
       iptables -w -t nat -I PREROUTING 1 -p tcp -m multiport --dports "$PORTS" -m comment --comment "$TUN_NAME" -j DNAT --to-destination "$IP_LOCAL_FOREIGN"
@@ -184,20 +197,19 @@ apply_tunnel() {
     iptables -w -t nat -C PREROUTING -p udp -m multiport --dports "$PORTS" -m comment --comment "$TUN_NAME" -j DNAT --to-destination "$IP_LOCAL_FOREIGN" 2>/dev/null || \
       iptables -w -t nat -I PREROUTING 1 -p udp -m multiport --dports "$PORTS" -m comment --comment "$TUN_NAME" -j DNAT --to-destination "$IP_LOCAL_FOREIGN"
 
-    # Faster static SNAT instead of MASQUERADE
     iptables -w -t nat -C POSTROUTING -o "$TUN_NAME" -j SNAT --to-source "$IP_LOCAL_IRAN" 2>/dev/null || \
       iptables -w -t nat -A POSTROUTING -o "$TUN_NAME" -j SNAT --to-source "$IP_LOCAL_IRAN"
 
   elif [[ "$LOCATION" == "2" ]]; then
     ip tunnel add "$TUN_NAME" mode gre local "$IP_FOREIGN" remote "$IP_IRAN" ttl 255 key "$TUN_ID" || return 1
-    ip link set "$TUN_NAME" mtu "$MTU" txqueuelen 1000 up
+    ip link set "$TUN_NAME" mtu "$MTU" txqueuelen 5000 up
     ip addr add "${IP_LOCAL_FOREIGN}/30" dev "$TUN_NAME"
+
+    tc qdisc del dev "$TUN_NAME" root 2>/dev/null || true
 
     optimize_kernel "2"
     sysctl -w "net.ipv4.conf.${TUN_NAME}.rp_filter=0" >/dev/null 2>&1 || true
-    tc qdisc replace dev "$TUN_NAME" root fq 2>/dev/null || true
 
-    # Drop public ICMP while allowing internal ping inside NECO tunnels
     iptables -w -C INPUT ! -i NECO+ -p icmp -j DROP 2>/dev/null || \
       iptables -w -A INPUT ! -i NECO+ -p icmp -j DROP
   fi
@@ -435,8 +447,9 @@ check_optimizations() {
   echo -e "Default Qdisc:      ${GREEN}$(sysctl -n net.core.default_qdisc 2>/dev/null)${RESET}"
   echo -e "Main IF ($main_if):     Qdisc: ${GREEN}${main_qdisc:-default}${RESET} | Window: ${GREEN}${cwnd_info}${RESET}"
   echo -e "TCP Write Buffer:   ${GREEN}$(sysctl -n net.ipv4.tcp_wmem 2>/dev/null)${RESET}"
+  echo -e "TCP Read Buffer:    ${GREEN}$(sysctl -n net.ipv4.tcp_rmem 2>/dev/null)${RESET}"
+  echo -e "No Metrics Save:    ${GREEN}$(sysctl -n net.ipv4.tcp_no_metrics_save 2>/dev/null)${RESET}"
   echo -e "Conntrack Max:      ${GREEN}$(sysctl -n net.netfilter.nf_conntrack_max 2>/dev/null || echo 'N/A')${RESET}"
-  echo -e "MTU Probing:        ${GREEN}$(sysctl -n net.ipv4.tcp_mtu_probing 2>/dev/null)${RESET}"
   echo ""
   echo -e "${CYAN}Active NECO Interfaces (MTU & Queue):${RESET}"
   shopt -s nullglob
@@ -450,7 +463,7 @@ check_optimizations() {
       local cur_mtu cur_qdisc
       cur_mtu=$(ip -o link show "$TUN_NAME" | awk '{for(i=1;i<=NF;i++) if($i=="mtu") print $(i+1)}')
       cur_qdisc=$(tc qdisc show dev "$TUN_NAME" 2>/dev/null | head -n 1 | awk '{print $2}')
-      echo -e "  ${YELLOW}${TUN_NAME}${RESET} -> MTU: ${GREEN}${cur_mtu}${RESET} | Qdisc: ${GREEN}${cur_qdisc:-default}${RESET}"
+      echo -e "  ${YELLOW}${TUN_NAME}${RESET} -> MTU: ${GREEN}${cur_mtu}${RESET} | Qdisc: ${GREEN}${cur_qdisc:-noqueue}${RESET}"
     fi
   done
   shopt -u nullglob
@@ -459,7 +472,6 @@ check_optimizations() {
   fi
 }
 
-# Handle systemd boot restore mode
 if [[ "$1" == "--restore" ]]; then
   restore_all
   exit 0
@@ -471,7 +483,7 @@ setup_systemd
 while true; do
   echo -e "${CYAN}"
   echo "========================================="
-  echo "     NECO Multi-GRE Manager (Turbo)"
+  echo "    NECO Multi-GRE Manager (Uncapped)"
   echo "========================================="
   echo -e "${RESET}"
   echo "1 - Add New Tunnel (Auto-Persistent)"
@@ -490,7 +502,7 @@ while true; do
     2) list_tunnels ;;
     3) edit_ports ;;
     4) test_tunnel ;;
-    5) restore_all && echo -e "${GREEN}[+] All saved tunnels reapplied & optimized.${RESET}" ;;
+    5) restore_all && echo -e "${GREEN}[+] All saved tunnels reapplied & uncapped.${RESET}" ;;
     6) delete_tunnel ;;
     7) check_optimizations ;;
     0) exit 0 ;;
