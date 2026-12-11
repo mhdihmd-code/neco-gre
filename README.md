@@ -6,4 +6,4 @@
 
 با دسترسی `root`:
 ```bash
-bash <(curl -Ls [https://raw.githubusercontent.com/mhdihmd-code/neco-gre/main/install.sh](https://raw.githubusercontent.com/mhdihmd-code/neco-gre/main/install.sh))
+bash <(curl -Ls https://raw.githubusercontent.com/mhdihmd-code/neco-gre/main/install.sh)
