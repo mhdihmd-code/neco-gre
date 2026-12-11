@@ -579,4 +579,247 @@ edit_ports() {
   echo -e "Current ports for ${CYAN}$TUN_NAME${RESET}: ${YELLOW}$PORTS${RESET}"
   echo -e "${YELLOW}Format: 443,8443,2000:3000 or mapped 9091>443${RESET}"
   read -r -p "Enter NEW full port list: " NEW_PORTS
-  NEW_PO
+  NEW_PORTS="${NEW_PORTS// /}"
+  NEW_PORTS="${NEW_PORTS//-/:}"
+
+  if [[ -z "$NEW_PORTS" ]]; then
+    echo -e "${RED}[!] Ports cannot be empty.${RESET}"
+    return
+  fi
+
+  remove_tunnel_runtime "$conf"
+  sed -i "s|^PORTS=.*|PORTS=\"$NEW_PORTS\"|" "$conf"
+
+  if apply_tunnel "$conf"; then
+    echo -e "${GREEN}[+] Ports updated for $TUN_NAME -> $NEW_PORTS${RESET}"
+  else
+    echo -e "${RED}[!] Failed to reapply tunnel $TUN_NAME.${RESET}"
+  fi
+}
+
+edit_mtu() {
+  list_tunnels || return
+  echo ""
+  read -r -p "Enter Tunnel ID to edit MTU: " TUN_ID
+  local conf="$CONFIG_DIR/tun_${TUN_ID}.conf"
+
+  if [[ ! -f "$conf" ]]; then
+    echo -e "${RED}[!] Tunnel ID $TUN_ID not found.${RESET}"
+    return
+  fi
+
+  local TUN_NAME="" MTU=""
+  # shellcheck disable=SC1090
+  source "$conf"
+  MTU="${MTU:-$DEFAULT_MTU}"
+
+  echo -e "Current MTU for ${CYAN}$TUN_NAME${RESET}: ${YELLOW}$MTU${RESET}"
+  read -r -p "Enter NEW MTU (1280-1472, e.g. 1380 or 1400 or 1440): " NEW_MTU
+  if ! [[ "$NEW_MTU" =~ ^[0-9]+$ ]] || (( NEW_MTU < 1280 || NEW_MTU > 1472 )); then
+    echo -e "${RED}[!] MTU must be between 1280 and 1472.${RESET}"
+    return
+  fi
+
+  remove_tunnel_runtime "$conf"
+  if grep -q '^MTU=' "$conf"; then
+    sed -i "s|^MTU=.*|MTU=\"$NEW_MTU\"|" "$conf"
+  else
+    echo "MTU=\"$NEW_MTU\"" >> "$conf"
+  fi
+
+  if apply_tunnel "$conf"; then
+    echo -e "${GREEN}[+] MTU updated for $TUN_NAME -> $NEW_MTU (MSS auto-adjusted to $((NEW_MTU - 80)))${RESET}"
+  else
+    echo -e "${RED}[!] Failed to reapply tunnel $TUN_NAME.${RESET}"
+  fi
+}
+
+bulk_update_ip() {
+  list_tunnels || return
+  echo -e "\n${CYAN}--- تغییر دسته‌جمعی آی‌پی سرور (Bulk IP Update) ---${RESET}"
+  echo "1 - تغییر آی‌پی سرور ایران (IRAN IP) در تانل‌ها"
+  echo "2 - تغییر آی‌پی سرور خارج (FOREIGN IP) در تانل‌ها"
+  read -r -p "یک گزینه را انتخاب کنید (1 یا 2): " IP_TYPE
+
+  if [[ "$IP_TYPE" != "1" && "$IP_TYPE" != "2" ]]; then
+    echo -e "${RED}[!] انتخاب نامعتبر است.${RESET}"
+    return
+  fi
+
+  read -r -p "آی‌پی قدیمی را وارد کنید (یا Enter بزنید تا همه تانل‌ها آپدیت شوند): " OLD_IP
+  read -r -p "آی‌پی جدید را وارد کنید: " NEW_IP
+
+  if [[ -z "$NEW_IP" ]]; then
+    echo -e "${RED}[!] آی‌پی جدید نمی‌تواند خالی باشد.${RESET}"
+    return
+  fi
+
+  local updated=0
+  shopt -s nullglob
+  for conf in "$CONFIG_DIR"/tun_*.conf; do
+    local IP_IRAN="" IP_FOREIGN="" TUN_NAME=""
+    # shellcheck disable=SC1090
+    source "$conf"
+
+    if [[ "$IP_TYPE" == "1" ]]; then
+      if [[ -z "$OLD_IP" || "$IP_IRAN" == "$OLD_IP" ]]; then
+        remove_tunnel_runtime "$conf"
+        sed -i "s|^IP_IRAN=.*|IP_IRAN=\"$NEW_IP\"|" "$conf"
+        if apply_tunnel "$conf"; then
+          echo -e "${GREEN}[+] $TUN_NAME updated (IRAN IP -> $NEW_IP)${RESET}"
+          ((updated++))
+        fi
+      fi
+    else
+      if [[ -z "$OLD_IP" || "$IP_FOREIGN" == "$OLD_IP" ]]; then
+        remove_tunnel_runtime "$conf"
+        sed -i "s|^IP_FOREIGN=.*|IP_FOREIGN=\"$NEW_IP\"|" "$conf"
+        if apply_tunnel "$conf"; then
+          echo -e "${GREEN}[+] $TUN_NAME updated (FOREIGN IP -> $NEW_IP)${RESET}"
+          ((updated++))
+        fi
+      fi
+    fi
+  done
+  shopt -u nullglob
+
+  if [[ "$updated" -eq 0 ]]; then
+    echo -e "${YELLOW}[!] هیچ تانلی با مشخصات واردشده پیدا نشد.${RESET}"
+  else
+    echo -e "${GREEN}[+] تعداد $updated تانل با موفقیت به‌روزرسانی شدند.${RESET}"
+  fi
+}
+
+delete_tunnel() {
+  list_tunnels || return
+  echo ""
+  read -r -p "Enter Tunnel ID to delete: " TUN_ID
+  local conf="$CONFIG_DIR/tun_${TUN_ID}.conf"
+
+  if [[ ! -f "$conf" ]]; then
+    echo -e "${RED}[!] Tunnel ID $TUN_ID not found.${RESET}"
+    return
+  fi
+
+  remove_tunnel_runtime "$conf"
+  rm -f "$conf"
+  echo -e "${GREEN}[+] Tunnel NECO-${TUN_ID} and its iptables rules were removed permanently.${RESET}"
+}
+
+test_tunnel() {
+  list_tunnels || return
+  echo ""
+  read -r -p "Enter Tunnel ID to test: " TUN_ID
+  local conf="$CONFIG_DIR/tun_${TUN_ID}.conf"
+
+  if [[ ! -f "$conf" ]]; then
+    echo -e "${RED}[!] Tunnel ID $TUN_ID not found.${RESET}"
+    return
+  fi
+
+  local LOCATION="" IP_LOCAL_IRAN="" IP_LOCAL_FOREIGN="" TUN_NAME=""
+  # shellcheck disable=SC1090
+  source "$conf"
+
+  local target_ip
+  if [[ "$LOCATION" == "1" ]]; then
+    target_ip="$IP_LOCAL_FOREIGN"
+  else
+    target_ip="$IP_LOCAL_IRAN"
+  fi
+
+  echo -e "${YELLOW}[*] Pinging peer internal IP ($target_ip) via $TUN_NAME...${RESET}"
+  if ping -I "$TUN_NAME" -c 3 -W 2 "$target_ip"; then
+    echo -e "${GREEN}[+] Tunnel $TUN_NAME is reachable!${RESET}"
+  else
+    echo -e "${RED}[!] Ping failed. Check that NECO-${TUN_ID} is also set up on the peer server and GRE is not blocked.${RESET}"
+  fi
+}
+
+check_status() {
+  local raw_notrack="OFF" wd_status="OFF"
+  iptables -w -t raw -C PREROUTING -p gre -j NOTRACK 2>/dev/null && raw_notrack="ON"
+  systemctl is-active --quiet neco-watchdog.service 2>/dev/null && wd_status="ON"
+
+  echo -e "\n${CYAN}--- Performance & Kernel Status ---${RESET}"
+  echo -e "IP Forwarding:      ${GREEN}$(sysctl -n net.ipv4.ip_forward 2>/dev/null)${RESET}"
+  echo -e "TCP Congestion:     ${GREEN}$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null)${RESET}"
+  echo -e "Default Qdisc:      ${GREEN}$(sysctl -n net.core.default_qdisc 2>/dev/null)${RESET}"
+  echo -e "CPU Cores / Mask:   ${GREEN}$(nproc) cores (RPS Mask: $(get_cpu_mask))${RESET}"
+  echo -e "GRE Raw NOTRACK:    ${GREEN}${raw_notrack}${RESET}"
+  echo -e "Small-Packet QoS:   ${GREEN}ON (TOS Minimize-Delay <= 256B)${RESET}"
+  echo -e "Auto-Heal Watchdog: ${GREEN}${wd_status}${RESET}"
+  echo -e "TCP Buffers:        ${YELLOW}Default OS ($(sysctl -n net.ipv4.tcp_wmem 2>/dev/null))${RESET}"
+  echo ""
+  echo -e "${CYAN}Active NECO Interfaces (MTU & Multi-Core RPS):${RESET}"
+  shopt -s nullglob
+  local found=0
+  for conf in "$CONFIG_DIR"/tun_*.conf; do
+    local TUN_NAME=""
+    # shellcheck disable=SC1090
+    source "$conf"
+    if ip link show "$TUN_NAME" >/dev/null 2>&1; then
+      found=1
+      local cur_mtu rps_val
+      cur_mtu=$(ip -o link show "$TUN_NAME" | awk '{for(i=1;i<=NF;i++) if($i=="mtu") print $(i+1)}')
+      rps_val=$(cat "/sys/class/net/${TUN_NAME}/queues/rx-0/rps_cpus" 2>/dev/null || echo "N/A")
+      echo -e "  ${YELLOW}${TUN_NAME}${RESET} -> MTU: ${GREEN}${cur_mtu}${RESET} | RPS CPU Mask: ${GREEN}${rps_val}${RESET}"
+    fi
+  done
+  shopt -u nullglob
+  if [[ "$found" -eq 0 ]]; then
+    echo -e "  ${YELLOW}No active NECO interfaces found.${RESET}"
+  fi
+}
+
+if [[ "$1" == "--restore" ]]; then
+  restore_all
+  exit 0
+elif [[ "$1" == "--watchdog" ]]; then
+  watchdog_loop
+  exit 0
+fi
+
+self_install
+setup_systemd
+
+while true; do
+  ACTIVE_CC=$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null | tr '[:lower:]' '[:upper:]')
+  echo -e "${CYAN}"
+  echo "========================================="
+  echo "      NECO Multi-GRE Manager (Pro)"
+  echo "========================================="
+  echo -e "${RESET}"
+  echo "1  - Add New Tunnel (Supports Port Map 9091>443)"
+  echo "2  - List Tunnels, Traffic & Status"
+  echo "3  - Edit Tunnel Ports (IRAN)"
+  echo "4  - Edit Tunnel MTU (Auto-MSS)"
+  echo "5  - Bulk Update Server IP (IRAN / FOREIGN)"
+  echo "6  - Test Tunnel Connection"
+  echo "7  - Restart / Reapply All Tunnels"
+  echo -e "8  - Switch CUBIC / BBR ${YELLOW}[Active: ${ACTIVE_CC}]${RESET}"
+  echo "9  - Auto-Heal Watchdog (نگهبان خودکار اتصال)"
+  echo "10 - Check Performance & Kernel Status"
+  echo "11 - Delete a Tunnel"
+  echo "0  - Exit"
+  echo ""
+  read -r -p "Select an option: " CHOICE
+
+  case "$CHOICE" in
+    1) add_tunnel ;;
+    2) list_tunnels ;;
+    3) edit_ports ;;
+    4) edit_mtu ;;
+    5) bulk_update_ip ;;
+    6) test_tunnel ;;
+    7) restore_all && echo -e "${GREEN}[+] All saved tunnels reapplied & optimized.${RESET}" ;;
+    8) select_congestion_control ;;
+    9) manage_watchdog ;;
+    10) check_status ;;
+    11) delete_tunnel ;;
+    0) exit 0 ;;
+    *) echo -e "${RED}[!] Invalid option.${RESET}" ;;
+  esac
+  echo ""
+  read -r -p "Press Enter to continue..." _
+done
