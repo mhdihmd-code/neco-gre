@@ -51,6 +51,12 @@ EOF
 
 optimize_kernel() {
   local role="$1"
+  local main_if def_route
+
+  # Remove temporary manual burst file if present to avoid duplicates
+  rm -f /etc/sysctl.d/99-z-neco-burst.conf
+
+  main_if=$(ip -4 route show default | awk '/default/ {print $5; exit}')
 
   if [[ "$role" == "1" ]]; then
     # IRAN server (High-throughput Forwarder / NAT)
@@ -62,12 +68,20 @@ net.ipv4.conf.all.rp_filter = 0
 net.ipv4.conf.default.rp_filter = 0
 net.core.default_qdisc = fq_codel
 net.core.netdev_max_backlog = 16384
+net.core.rmem_default = 1048576
+net.core.wmem_default = 1048576
 net.core.rmem_max = 16777216
 net.core.wmem_max = 16777216
 net.netfilter.nf_conntrack_max = 262144
 EOF
+    sysctl -p "$SYSCTL_PATH" >/dev/null 2>&1 || true
+
+    if [[ -n "$main_if" ]]; then
+      tc qdisc replace dev "$main_if" root fq_codel 2>/dev/null || true
+    fi
+
   elif [[ "$role" == "2" ]]; then
-    # FOREIGN server (TCP Endpoint with BBR)
+    # FOREIGN server (TCP Endpoint with BBR + Instant Burst)
     modprobe tcp_bbr 2>/dev/null || true
     cat <<EOF > "$SYSCTL_PATH"
 # NECO Multi-GRE Optimizations (FOREIGN Endpoint)
@@ -75,17 +89,29 @@ net.ipv4.conf.all.rp_filter = 0
 net.ipv4.conf.default.rp_filter = 0
 net.core.default_qdisc = fq
 net.ipv4.tcp_congestion_control = bbr
+net.core.rmem_default = 1048576
+net.core.wmem_default = 1048576
 net.core.rmem_max = 16777216
 net.core.wmem_max = 16777216
-net.ipv4.tcp_rmem = 4096 87380 16777216
-net.ipv4.tcp_wmem = 4096 65536 16777216
+net.ipv4.tcp_rmem = 4096 1048576 16777216
+net.ipv4.tcp_wmem = 4096 1048576 16777216
+net.ipv4.tcp_notsent_lowat = 131072
 net.ipv4.tcp_mtu_probing = 1
 net.ipv4.tcp_fastopen = 3
 net.ipv4.tcp_slow_start_after_idle = 0
 EOF
-  fi
+    sysctl -p "$SYSCTL_PATH" >/dev/null 2>&1 || true
 
-  sysctl -p "$SYSCTL_PATH" >/dev/null 2>&1 || true
+    if [[ -n "$main_if" ]]; then
+      tc qdisc replace dev "$main_if" root fq 2>/dev/null || true
+    fi
+
+    def_route=$(ip -4 route show default | head -n 1 | sed -E 's/\binitcwnd [0-9]+\b//g; s/\binitrwnd [0-9]+\b//g' | xargs)
+    if [[ -n "$def_route" ]]; then
+      # shellcheck disable=SC2086
+      ip -4 route change $def_route initcwnd 32 initrwnd 32 2>/dev/null || true
+    fi
+  fi
 }
 
 remove_tunnel_runtime() {
@@ -398,10 +424,17 @@ test_tunnel() {
 }
 
 check_optimizations() {
+  local main_if main_qdisc cwnd_info
+  main_if=$(ip -4 route show default | awk '/default/ {print $5; exit}')
+  main_qdisc=$(tc qdisc show dev "$main_if" 2>/dev/null | head -n 1 | awk '{print $2}')
+  cwnd_info=$(ip -4 route show default | head -n 1 | grep -oE 'initcwnd [0-9]+ initrwnd [0-9]+' || echo "default (10)")
+
   echo -e "\n${CYAN}--- Kernel & Tunnel Optimization Status ---${RESET}"
   echo -e "IP Forwarding:      ${GREEN}$(sysctl -n net.ipv4.ip_forward 2>/dev/null)${RESET}"
   echo -e "TCP Congestion:     ${GREEN}$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null)${RESET}"
   echo -e "Default Qdisc:      ${GREEN}$(sysctl -n net.core.default_qdisc 2>/dev/null)${RESET}"
+  echo -e "Main IF ($main_if):     Qdisc: ${GREEN}${main_qdisc:-default}${RESET} | Window: ${GREEN}${cwnd_info}${RESET}"
+  echo -e "TCP Write Buffer:   ${GREEN}$(sysctl -n net.ipv4.tcp_wmem 2>/dev/null)${RESET}"
   echo -e "Conntrack Max:      ${GREEN}$(sysctl -n net.netfilter.nf_conntrack_max 2>/dev/null || echo 'N/A')${RESET}"
   echo -e "MTU Probing:        ${GREEN}$(sysctl -n net.ipv4.tcp_mtu_probing 2>/dev/null)${RESET}"
   echo ""
