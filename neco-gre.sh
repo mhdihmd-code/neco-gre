@@ -22,13 +22,38 @@ fi
 
 mkdir -p "$CONFIG_DIR"
 
+detect_server_role() {
+  local role="2"
+  shopt -s nullglob
+  for conf in "$CONFIG_DIR"/tun_*.conf; do
+    local LOCATION=""
+    # shellcheck disable=SC1090
+    source "$conf"
+    if [[ "$LOCATION" == "1" ]]; then
+      role="1"
+      break
+    fi
+  done
+  shopt -u nullglob
+  echo "$role"
+}
+
 get_saved_cc() {
-  local CC_ALGO="cubic"
+  local role="${1:-$(detect_server_role)}"
+  local CC_ALGO=""
   if [[ -f "$CC_CONF" ]]; then
     # shellcheck disable=SC1090
     source "$CC_CONF"
   fi
-  echo "${CC_ALGO:-cubic}"
+  if [[ -n "$CC_ALGO" ]]; then
+    echo "$CC_ALGO"
+  elif [[ "$role" == "1" ]]; then
+    # IRAN default: CUBIC avoids international uplink policer drops
+    echo "cubic"
+  else
+    # FOREIGN default: BBR maximizes international downlink throughput
+    echo "bbr"
+  fi
 }
 
 get_primary_ip() {
@@ -119,7 +144,7 @@ optimize_kernel() {
   local selected_cc qdisc cc
 
   rm -f /etc/sysctl.d/99-z-neco-burst.conf /etc/sysctl.d/99-bbr.conf
-  selected_cc=$(get_saved_cc)
+  selected_cc=$(get_saved_cc "$role")
 
   if [[ "$selected_cc" == "bbr" ]]; then
     modprobe tcp_bbr 2>/dev/null || true
@@ -164,11 +189,48 @@ EOF
     iptables -w -t raw -I OUTPUT 1 -p gre -j NOTRACK
 }
 
+find_best_mtu() {
+  local target_ip="$1"
+  if ping -M do -s 1472 -c 1 -W 1 "$target_ip" >/dev/null 2>&1; then
+    echo "1472"
+    return 0
+  fi
+
+  if ! ping -M do -s 1200 -c 1 -W 1 "$target_ip" >/dev/null 2>&1; then
+    echo "0"
+    return 1
+  fi
+
+  local low=1200 high=1471 mid best=1200
+  while (( low <= high )); do
+    mid=$(( (low + high) / 2 ))
+    if ping -M do -s "$mid" -c 1 -W 1 "$target_ip" >/dev/null 2>&1; then
+      best=$mid
+      low=$(( mid + 1 ))
+    else
+      high=$(( mid - 1 ))
+    fi
+  done
+  echo "$best"
+  return 0
+}
+
+get_balanced_mtu() {
+  local max_gre_mtu="$1"
+  if (( max_gre_mtu <= 0 )); then
+    echo "1400"
+  elif (( max_gre_mtu >= 1420 )); then
+    echo "1400"
+  else
+    echo $(( max_gre_mtu - 20 ))
+  fi
+}
+
 cleanup_test_tunnel() {
   ip link set NECO-TEST down 2>/dev/null || true
   ip tunnel del NECO-TEST 2>/dev/null || true
   local saved_cc
-  saved_cc=$(get_saved_cc)
+  saved_cc=$(get_saved_cc "$(detect_server_role)")
   set_temp_cc "$saved_cc" >/dev/null 2>&1 || true
 }
 
@@ -182,167 +244,136 @@ run_iperf_pair() {
 }
 
 pre_tunnel_test() {
-  echo -e "\n${CYAN}--- تست اتصال و سرعت قبل از ساخت تانل (Pre-Tunnel Test) ---${RESET}"
-  echo "1 - تست سریع اتصال و پینگ (فقط با وارد کردن IP سرور مقابل)"
-  echo "2 - تست کامل پروتکل GRE + سرعت دانلود و آپلود با انتخاب CUBIC / BBR"
+  echo -e "\n${CYAN}--- تست اتصال، MTU و سرعت (حالت ترکیبی: خارج BBR / ایران CUBIC) ---${RESET}"
+  echo "1 - سرور خارج (FOREIGN - حالت شنود / ابتدا روی خارج اجرا شود)"
+  echo "2 - سرور ایران (IRAN - اتصال به خارج، تشخیص MTU و تست سرعت)"
   echo "0 - بازگشت به منو"
-  read -r -p "یک گزینه را انتخاب کنید: " T_MODE
+  read -r -p "انتخاب (0-2): " T_ROLE
 
-  if [[ "$T_MODE" == "1" ]]; then
-    read -r -p "آی‌پی عمومی سرور مقابل را وارد کنید: " PEER_IP
-    if [[ -z "$PEER_IP" ]]; then
-      echo -e "${RED}[!] آی‌پی نمی‌تواند خالی باشد.${RESET}"
+  [[ "$T_ROLE" == "0" ]] && return
+
+  if [[ "$T_ROLE" != "1" && "$T_ROLE" != "2" ]]; then
+    echo -e "${RED}[!] انتخاب نامعتبر است.${RESET}"
+    return
+  fi
+
+  if ! command -v iperf3 >/dev/null 2>&1; then
+    echo -e "${YELLOW}[*] در حال نصب ابزار تست سرعت iperf3...${RESET}"
+    if command -v apt-get >/dev/null 2>&1; then
+      apt-get update -qq && apt-get install -y -qq iperf3 >/dev/null 2>&1
+    elif command -v yum >/dev/null 2>&1; then
+      yum install -y -q iperf3 >/dev/null 2>&1
+    fi
+    if ! command -v iperf3 >/dev/null 2>&1; then
+      echo -e "${RED}[!] نصب iperf3 ناموفق بود. دستی نصب کنید: apt install -y iperf3${RESET}"
+      return
+    fi
+  fi
+
+  local def_ip
+  def_ip=$(get_primary_ip)
+
+  if [[ "$T_ROLE" == "1" ]]; then
+    read -r -p "آی‌پی سرور ایران (IRAN IP): " T_IRAN
+    read -r -p "آی‌پی سرور خارج [پیش‌فرض: ${def_ip}]: " T_FOREIGN
+    T_FOREIGN="${T_FOREIGN:-$def_ip}"
+    read -r -p "پورت تست [پیش‌فرض: 5201]: " T_PORT
+    T_PORT="${T_PORT:-5201}"
+
+    if [[ -z "$T_IRAN" || -z "$T_FOREIGN" ]]; then
+      echo -e "${RED}[!] آی‌پی‌ها نمی‌توانند خالی باشند.${RESET}"
       return
     fi
 
+    # Hybrid mode: FOREIGN uses BBR + fq
+    set_temp_cc "bbr" || echo -e "${YELLOW}[!] کرنل این سرور از BBR پشتیبانی نمی‌کند؛ روی CUBIC اجرا می‌شود.${RESET}"
+
+    local f_mtu
+    f_mtu=$(find_best_mtu "$T_IRAN")
+    (( f_mtu <= 0 )) && f_mtu=1440
+
     modprobe ip_gre 2>/dev/null || true
-    modprobe tcp_bbr 2>/dev/null || true
-    local gre_ok="NO" bbr_ok="NO"
-    [[ -d /sys/module/ip_gre ]] && gre_ok="YES"
-    sysctl -n net.ipv4.tcp_available_congestion_control 2>/dev/null | grep -qw "bbr" && bbr_ok="YES"
+    cleanup_test_tunnel
+    iptables -w -C INPUT -p gre -j ACCEPT 2>/dev/null || iptables -w -I INPUT -p gre -j ACCEPT
+    ip tunnel add NECO-TEST mode gre local "$T_FOREIGN" remote "$T_IRAN" ttl 255 key 9999
+    ip link set NECO-TEST mtu "$f_mtu" up
+    ip addr add 10.254.254.1/30 dev NECO-TEST
+    sysctl -w net.ipv4.conf.NECO-TEST.rp_filter=0 >/dev/null 2>&1 || true
 
-    echo -e "\n${YELLOW}[*] بررسی آمادگی کرنل و پینگ سرور ($PEER_IP)...${RESET}"
-    echo -e "ماژول GRE کرنل: ${GREEN}${gre_ok}${RESET} | پشتیبانی BBR: ${GREEN}${bbr_ok}${RESET}"
-    if ping -c 5 -W 2 "$PEER_IP"; then
-      echo -e "${GREEN}[+] ارتباط شبکه بین دو سرور برقرار است! می‌توانید تانل را بسازید.${RESET}"
+    echo -e "\n${GREEN}[+] سرور خارج در حالت شنود قرار گرفت (الگوریتم: $(sysctl -n net.ipv4.tcp_congestion_control) + $(sysctl -n net.core.default_qdisc) | MTU: ${f_mtu})${RESET}"
+    echo -e "${YELLOW}[*] حالا روی سرور ایران گزینه 0 و سپس 2 را بزنید.${RESET}"
+    echo -e "${YELLOW}[*] پس از پایان تست روی ایران، کلید Ctrl+C را بزنید تا تانل موقت پاک شود.${RESET}\n"
+
+    trap 'cleanup_test_tunnel; trap - INT; echo -e "\n${GREEN}[+] تانل موقت تست پاک شد.${RESET}"; return' INT
+    iperf3 -s -p "$T_PORT"
+    trap - INT
+    cleanup_test_tunnel
+
+  elif [[ "$T_ROLE" == "2" ]]; then
+    read -r -p "آی‌پی سرور ایران [پیش‌فرض: ${def_ip}]: " T_IRAN
+    T_IRAN="${T_IRAN:-$def_ip}"
+    read -r -p "آی‌پی سرور خارج (FOREIGN IP): " T_FOREIGN
+    read -r -p "پورت تست [پیش‌فرض: 5201]: " T_PORT
+    T_PORT="${T_PORT:-5201}"
+
+    if [[ -z "$T_IRAN" || -z "$T_FOREIGN" ]]; then
+      echo -e "${RED}[!] آی‌پی‌ها نمی‌توانند خالی باشند.${RESET}"
+      return
+    fi
+
+    # Hybrid mode: IRAN uses CUBIC + fq_codel
+    set_temp_cc "cubic"
+
+    echo -e "\n${YELLOW}[1/3] در حال پیدا کردن بهترین MTU مسیر بین دو سرور...${RESET}"
+    local max_mtu balanced_mtu active_test_mtu
+    max_mtu=$(find_best_mtu "$T_FOREIGN")
+    if (( max_mtu > 0 )); then
+      balanced_mtu=$(get_balanced_mtu "$max_mtu")
+      active_test_mtu="$max_mtu"
+      echo -e "${GREEN}[+] بهترین MTU کشف شد -> حداکثر مسیر: ${max_mtu} | پیشنهادی موبایل و گیم: ${balanced_mtu}${RESET}"
     else
-      echo -e "${RED}[!] پینگ پاسخ نداد. ممکن است ICMP روی سرور مقابل بسته باشد یا مسیر ارتباطی قطع باشد.${RESET}"
+      balanced_mtu="1400"
+      active_test_mtu="1440"
+      echo -e "${YELLOW}[*] تست PMTUD محدود شد؛ تانل تست با MTU استاندارد ${active_test_mtu} ساخته می‌شود.${RESET}"
     fi
 
-  elif [[ "$T_MODE" == "2" ]]; then
-    if ! command -v iperf3 >/dev/null 2>&1; then
-      echo -e "${YELLOW}[*] در حال نصب ابزار تست سرعت iperf3...${RESET}"
-      if command -v apt-get >/dev/null 2>&1; then
-        apt-get update -qq && apt-get install -y -qq iperf3 >/dev/null 2>&1
-      elif command -v yum >/dev/null 2>&1; then
-        yum install -y -q iperf3 >/dev/null 2>&1
-      fi
-      if ! command -v iperf3 >/dev/null 2>&1; then
-        echo -e "${RED}[!] نصب iperf3 ناموفق بود. دستی نصب کنید: apt install -y iperf3${RESET}"
-        return
-      fi
+    modprobe ip_gre 2>/dev/null || true
+    cleanup_test_tunnel
+    iptables -w -C INPUT -p gre -j ACCEPT 2>/dev/null || iptables -w -I INPUT -p gre -j ACCEPT
+    ip tunnel add NECO-TEST mode gre local "$T_IRAN" remote "$T_FOREIGN" ttl 255 key 9999
+    ip link set NECO-TEST mtu "$active_test_mtu" up
+    ip addr add 10.254.254.2/30 dev NECO-TEST
+    sysctl -w net.ipv4.conf.NECO-TEST.rp_filter=0 >/dev/null 2>&1 || true
+
+    echo -e "\n${YELLOW}[2/3] بررسی اتصال پینگ داخل تانل GRE به سرور خارج...${RESET}"
+    if ! ping -I NECO-TEST -c 3 -W 2 10.254.254.1 >/dev/null 2>&1; then
+      echo -e "${RED}[!] پینگ داخل GRE برقرار نشد!${RESET}"
+      echo -e "${YELLOW}    • مطمئن شوید گزینه 0 -> 1 روی سرور خارج در حال اجراست.${RESET}"
+      echo -e "${YELLOW}    • اگر روی خارج فعال است، یعنی دیتاسنتر پروتکل GRE (شماره ۴۷) را مسدود کرده است.${RESET}"
+      cleanup_test_tunnel
+      return
     fi
 
-    echo -e "\n${CYAN}نقش این سرور را برای تست انتخاب کنید:${RESET}"
-    echo "1 - سرور خارج (FOREIGN - حالت شنود / ابتدا روی خارج اجرا شود)"
-    echo "2 - سرور ایران (IRAN - حالت تست‌کننده و نمایش سرعت)"
-    read -r -p "انتخاب (1 یا 2): " T_ROLE
+    local avg_ping
+    avg_ping=$(ping -I NECO-TEST -c 4 -W 2 10.254.254.1 2>/dev/null | awk -F'/' 'END{print $5}')
+    echo -e "${GREEN}[+] پروتکل GRE کاملاً باز است! میانگین پینگ داخل تانل: ${avg_ping:-N/A} ms${RESET}"
 
-    local def_ip
-    def_ip=$(get_primary_ip)
+    echo -e "\n${YELLOW}[3/3] در حال اجرای تست سرعت دانلود و آپلود ترکیبی (حدود ۱۲ ثانیه)...${RESET}"
+    local hybrid_out
+    hybrid_out=$(run_iperf_pair "10.254.254.1" "$T_PORT")
 
-    if [[ "$T_ROLE" == "1" ]]; then
-      read -r -p "آی‌پی سرور ایران (IRAN IP): " T_IRAN
-      read -r -p "آی‌پی سرور خارج [پیش‌فرض: ${def_ip}]: " T_FOREIGN
-      T_FOREIGN="${T_FOREIGN:-$def_ip}"
-      read -r -p "پورت تست [پیش‌فرض: 5201]: " T_PORT
-      T_PORT="${T_PORT:-5201}"
-
-      if [[ -z "$T_IRAN" || -z "$T_FOREIGN" ]]; then
-        echo -e "${RED}[!] آی‌پی‌ها نمی‌توانند خالی باشند.${RESET}"
-        return
-      fi
-
-      echo "الگوریتم سرور خارج هنگام تست:"
-      echo "1 - CUBIC + fq_codel"
-      echo "2 - BBR + fq"
-      echo "3 - بدون تغییر (وضعیت فعلی سرور)"
-      read -r -p "انتخاب (1-3): " F_CC
-
-      if [[ "$F_CC" == "1" ]]; then
-        set_temp_cc "cubic"
-      elif [[ "$F_CC" == "2" ]]; then
-        set_temp_cc "bbr" || echo -e "${YELLOW}[!] این سرور از BBR پشتیبانی نمی‌کند، روی CUBIC تست می‌شود.${RESET}"
-      fi
-
-      modprobe ip_gre 2>/dev/null || true
-      cleanup_test_tunnel
-      iptables -w -C INPUT -p gre -j ACCEPT 2>/dev/null || iptables -w -I INPUT -p gre -j ACCEPT
-      ip tunnel add NECO-TEST mode gre local "$T_FOREIGN" remote "$T_IRAN" ttl 255 key 9999
-      ip link set NECO-TEST mtu 1440 up
-      ip addr add 10.254.254.1/30 dev NECO-TEST
-      sysctl -w net.ipv4.conf.NECO-TEST.rp_filter=0 >/dev/null 2>&1 || true
-
-      echo -e "\n${GREEN}[+] سرور خارج آماده تست شد (Algorithm: $(sysctl -n net.ipv4.tcp_congestion_control))${RESET}"
-      echo -e "${YELLOW}[*] حالا گزینه 0 -> 2 -> 2 را روی سرور ایران اجرا کنید.${RESET}"
-      echo -e "${YELLOW}[*] پس از پایان تست روی ایران، اینجا کلید Ctrl+C را بزنید تا تانل موقت پاک شود.${RESET}\n"
-
-      trap 'cleanup_test_tunnel; trap - INT; echo -e "\n${GREEN}[+] تانل موقت تست پاک شد.${RESET}"; return' INT
-      iperf3 -s -p "$T_PORT"
-      trap - INT
-      cleanup_test_tunnel
-
-    elif [[ "$T_ROLE" == "2" ]]; then
-      read -r -p "آی‌پی سرور ایران [پیش‌فرض: ${def_ip}]: " T_IRAN
-      T_IRAN="${T_IRAN:-$def_ip}"
-      read -r -p "آی‌پی سرور خارج (FOREIGN IP): " T_FOREIGN
-      read -r -p "پورت تست [پیش‌فرض: 5201]: " T_PORT
-      T_PORT="${T_PORT:-5201}"
-
-      if [[ -z "$T_IRAN" || -z "$T_FOREIGN" ]]; then
-        echo -e "${RED}[!] آی‌پی‌ها نمی‌توانند خالی باشند.${RESET}"
-        return
-      fi
-
-      echo -e "\n${CYAN}نوع تست سرعت را انتخاب کنید:${RESET}"
-      echo "1 - تست با CUBIC + fq_codel"
-      echo "2 - تست با BBR + fq"
-      echo "3 - مقایسه هر دو (ابتدا CUBIC و سپس BBR)"
-      read -r -p "انتخاب (1-3): " I_CC
-
-      modprobe ip_gre 2>/dev/null || true
-      cleanup_test_tunnel
-      iptables -w -C INPUT -p gre -j ACCEPT 2>/dev/null || iptables -w -I INPUT -p gre -j ACCEPT
-      ip tunnel add NECO-TEST mode gre local "$T_IRAN" remote "$T_FOREIGN" ttl 255 key 9999
-      ip link set NECO-TEST mtu 1440 up
-      ip addr add 10.254.254.2/30 dev NECO-TEST
-      sysctl -w net.ipv4.conf.NECO-TEST.rp_filter=0 >/dev/null 2>&1 || true
-
-      echo -e "\n${YELLOW}[1/2] بررسی اتصال پینگ داخل تانل GRE به سرور خارج...${RESET}"
-      if ! ping -I NECO-TEST -c 3 -W 2 10.254.254.1 >/dev/null 2>&1; then
-        echo -e "${RED}[!] پینگ داخل GRE برقرار نشد!${RESET}"
-        echo -e "${YELLOW}    • مطمئن شوید گزینه 0 روی سرور خارج در حال اجراست.${RESET}"
-        echo -e "${YELLOW}    • اگر روی خارج فعال است، یعنی دیتاسنتر پروتکل GRE (شماره ۴۷) را مسدود کرده است.${RESET}"
-        cleanup_test_tunnel
-        return
-      fi
-
-      local avg_ping
-      avg_ping=$(ping -I NECO-TEST -c 4 -W 2 10.254.254.1 2>/dev/null | awk -F'/' 'END{print $5}')
-      echo -e "${GREEN}[+] پروتکل GRE کاملاً باز است! میانگین پینگ داخل تانل: ${avg_ping:-N/A} ms${RESET}"
-
-      echo -e "\n${YELLOW}[2/2] در حال اجرای تست سرعت دانلود و آپلود...${RESET}"
-      local cubic_out="" bbr_out=""
-
-      if [[ "$I_CC" == "1" || "$I_CC" == "3" ]]; then
-        set_temp_cc "cubic"
-        echo -e "${CYAN}[*] تست با الگوریتم CUBIC + fq_codel (حدود ۱۲ ثانیه)...${RESET}"
-        cubic_out=$(run_iperf_pair "10.254.254.1" "$T_PORT")
-      fi
-
-      if [[ "$I_CC" == "2" || "$I_CC" == "3" ]]; then
-        if set_temp_cc "bbr"; then
-          echo -e "${CYAN}[*] تست با الگوریتم BBR + fq (حدود ۱۲ ثانیه)...${RESET}"
-          bbr_out=$(run_iperf_pair "10.254.254.1" "$T_PORT")
-        else
-          echo -e "${RED}[!] کرنل سرور ایران از BBR پشتیبانی نمی‌کند.${RESET}"
-        fi
-      fi
-
-      echo -e "\n${CYAN}================ نتیجه تست اتصال و سرعت ================${RESET}"
-      echo -e "وضعیت GRE: ${GREEN}متصل (OK)${RESET} | پینگ داخلی: ${GREEN}${avg_ping:-N/A} ms${RESET}"
-      if [[ -n "$cubic_out" ]]; then
-        echo -e "CUBIC + fq_codel -> دانلود: ${GREEN}${cubic_out%%|*}${RESET} | آپلود: ${GREEN}${cubic_out##*|}${RESET}"
-      fi
-      if [[ -n "$bbr_out" ]]; then
-        echo -e "BBR + fq         -> دانلود: ${GREEN}${bbr_out%%|*}${RESET} | آپلود: ${GREEN}${bbr_out##*|}${RESET}"
-      fi
-      echo -e "${CYAN}========================================================${RESET}"
-
-      cleanup_test_tunnel
+    echo -e "\n${CYAN}================ نتیجه تست اتصال، MTU و سرعت ================${RESET}"
+    echo -e "وضعیت GRE:        ${GREEN}متصل (OK)${RESET} | پینگ داخلی: ${GREEN}${avg_ping:-N/A} ms${RESET}"
+    echo -e "حالت ترکیبی:      خارج (${GREEN}BBR + fq${RESET}) ↔ ایران (${GREEN}CUBIC + fq_codel${RESET})"
+    if (( max_mtu > 0 )); then
+      echo -e "بهترین MTU مسیر:  ${GREEN}${max_mtu}${RESET} (حداکثر سرعت) | ${GREEN}${balanced_mtu}${RESET} (پیشنهادی گیم و اینترنت موبایل)"
     else
-      echo -e "${RED}[!] انتخاب نامعتبر است.${RESET}"
+      echo -e "بهترین MTU مسیر:  ${GREEN}1400${RESET} (پیشنهادی گیم و موبایل) | ${GREEN}1440${RESET} (پیش‌فرض)"
     fi
+    echo -e "سرعت تست‌شده:     دانلود: ${GREEN}${hybrid_out%%|*}${RESET} | آپلود: ${GREEN}${hybrid_out##*|}${RESET}"
+    echo -e "${CYAN}==============================================================${RESET}"
+
+    cleanup_test_tunnel
   fi
 }
 
@@ -579,12 +610,11 @@ select_congestion_control() {
   echo -e "وضعیت فعلی سرور: ${GREEN}${cur_cc} + ${cur_qdisc}${RESET}"
   echo -e "الگوریتم‌های پشتیبانی‌شده در کرنل: ${YELLOW}${avail_cc}${RESET}"
   echo "-------------------------------------------------------------------"
-  echo -e "${GREEN}1 - CUBIC + fq_codel (پیش‌فرض و پیشنهادی برای پایداری و سرعت واقعی)${RESET}"
-  echo "    • سازگارترین حالت با اینترنت موبایل ایران و خطوط دارای محدودکننده سرعت."
-  echo "    • جلوگیری از نوسان سرعت دانلود و آپلود و قابل اجرا روی تمام سرورها."
+  echo -e "${GREEN}1 - CUBIC + fq_codel (پیشنهادی و پیش‌فرض سرور ایران)${RESET}"
+  echo "    • بهترین گزینه برای سرور ایران جهت حفظ سرعت آپلود بالا و جلوگیری از برخورد با محدودکننده اپراتور."
   echo ""
-  echo -e "${YELLOW}2 - BBR + fq (مناسب برای مسیرهای بین‌المللی دارای پکت‌لاس)${RESET}"
-  echo "    • مناسب برای سرور خارج در مسیرهای دارای پکت‌لاس که هسته آن‌ها از BBR پشتیبانی می‌کند."
+  echo -e "${YELLOW}2 - BBR + fq (پیشنهادی و پیش‌فرض سرور خارج)${RESET}"
+  echo "    • بهترین گزینه برای سرور خارج جهت ارسال پرسرعت دانلود در مسیرهای بین‌المللی دارای پینگ بالا."
   echo "-------------------------------------------------------------------"
   read -r -p "یک گزینه را انتخاب کنید (1 یا 2): " CC_CHOICE
 
@@ -603,21 +633,7 @@ select_congestion_control() {
   fi
 
   echo "CC_ALGO=\"$new_cc\"" > "$CC_CONF"
-
-  local detected_role="2"
-  shopt -s nullglob
-  for conf in "$CONFIG_DIR"/tun_*.conf; do
-    local LOCATION=""
-    # shellcheck disable=SC1090
-    source "$conf"
-    if [[ "$LOCATION" == "1" ]]; then
-      detected_role="1"
-      break
-    fi
-  done
-  shopt -u nullglob
-
-  optimize_kernel "$detected_role"
+  optimize_kernel "$(detect_server_role)"
   echo -e "${GREEN}[+] الگوریتم شبکه با موفقیت روی $(sysctl -n net.ipv4.tcp_congestion_control) + $(sysctl -n net.core.default_qdisc) تنظیم و دائمی شد.${RESET}"
 }
 
@@ -994,7 +1010,7 @@ while true; do
   echo "      NECO Multi-GRE Manager (Pro)"
   echo "========================================="
   echo -e "${RESET}"
-  echo -e "0  - ${GREEN}Connection & Speed Test (تست اتصال و سرعت CUBIC/BBR)${RESET}"
+  echo -e "0  - ${GREEN}Connection, MTU & Speed Test (تست اتصال و سرعت ترکیبی)${RESET}"
   echo "1  - Add New Tunnel (Supports Port Map 9091>443)"
   echo "2  - List Tunnels, Traffic & Status"
   echo "3  - Edit Tunnel Ports (IRAN)"
