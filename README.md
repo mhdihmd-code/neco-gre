@@ -66,7 +66,7 @@ Unlike user-space tunneling tools that introduce context-switching overhead, NEC
 Run the following command as `root` on **both** IRAN and FOREIGN servers:
 
 ```bash
-bash <(curl -Ls [https://raw.githubusercontent.com/mhdihmd-code/neco-gre/main/install.sh]
+bash <(curl -Ls https://raw.githubusercontent.com/mhdihmd-code/neco-gre/main/install.sh)
 ```
 
 **Force Instant Update (Bypassing GitHub CDN Cache):**
@@ -178,7 +178,7 @@ sudo neco-gre
 دستور زیر را با دسترسی **`root`** روی **هر دو سرور ایران و خارج** اجرا کنید:
 
 ```bash
-bash <(curl -Ls [https://raw.githubusercontent.com/mhdihmd-code/neco-gre/main/install.sh]
+bash <(curl -Ls https://raw.githubusercontent.com/mhdihmd-code/neco-gre/main/install.sh)
 ```
 
 **دستور آپدیت فوری (بدون معطلی برای کش گیتهاب):**
