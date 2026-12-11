@@ -7,6 +7,7 @@ RED='\033[0;31m'
 RESET='\033[0m'
 
 CONFIG_DIR="/etc/neco-gre"
+CC_CONF="$CONFIG_DIR/cc.conf"
 BIN_PATH="/usr/local/bin/neco-gre"
 SERVICE_PATH="/etc/systemd/system/neco-gre.service"
 SYSCTL_PATH="/etc/sysctl.d/99-neco-gre.conf"
@@ -18,6 +19,15 @@ if [[ $EUID -ne 0 ]]; then
 fi
 
 mkdir -p "$CONFIG_DIR"
+
+get_saved_cc() {
+  local CC_ALGO="bbr"
+  if [[ -f "$CC_CONF" ]]; then
+    # shellcheck disable=SC1090
+    source "$CC_CONF"
+  fi
+  echo "${CC_ALGO:-bbr}"
+}
 
 self_install() {
   local current_script
@@ -51,77 +61,101 @@ EOF
 
 optimize_kernel() {
   local role="$1"
-  local main_if def_route
+  local selected_cc qdisc cc
 
-  rm -f /etc/sysctl.d/99-z-neco-burst.conf
-  main_if=$(ip -4 route show default | awk '/default/ {print $5; exit}')
+  rm -f /etc/sysctl.d/99-z-neco-burst.conf /etc/sysctl.d/99-bbr.conf
+  selected_cc=$(get_saved_cc)
+
+  if [[ "$selected_cc" == "bbr" ]]; then
+    modprobe tcp_bbr 2>/dev/null || true
+    if sysctl -n net.ipv4.tcp_available_congestion_control 2>/dev/null | grep -qw "bbr"; then
+      cc="bbr"
+      qdisc="fq"
+    else
+      cc="cubic"
+      qdisc="fq_codel"
+    fi
+  else
+    cc="cubic"
+    qdisc="fq_codel"
+  fi
 
   if [[ "$role" == "1" ]]; then
-    # IRAN server (Uncapped High-Throughput Forwarder / NAT)
-    modprobe nf_conntrack 2>/dev/null || true
     cat <<EOF > "$SYSCTL_PATH"
-# NECO Multi-GRE Uncapped Optimizations (IRAN Forwarder)
+# NECO Multi-GRE Clean Config (IRAN)
 net.ipv4.ip_forward = 1
 net.ipv4.conf.all.rp_filter = 0
 net.ipv4.conf.default.rp_filter = 0
-net.core.default_qdisc = fq_codel
-net.core.netdev_max_backlog = 65536
-net.core.netdev_budget = 600
-net.core.rmem_default = 524288
-net.core.wmem_default = 524288
-net.core.rmem_max = 33554432
-net.core.wmem_max = 33554432
-net.ipv4.tcp_no_metrics_save = 1
-net.netfilter.nf_conntrack_max = 1048576
+net.core.default_qdisc = $qdisc
+net.ipv4.tcp_congestion_control = $cc
 EOF
-    sysctl -p "$SYSCTL_PATH" >/dev/null 2>&1 || true
-
-    if [[ -n "$main_if" ]]; then
-      ip link set dev "$main_if" txqueuelen 5000 2>/dev/null || true
-      tc qdisc replace dev "$main_if" root fq_codel 2>/dev/null || true
-    fi
-
-  elif [[ "$role" == "2" ]]; then
-    # FOREIGN server (Uncapped Symmetric Download & Upload Endpoint)
-    modprobe tcp_bbr 2>/dev/null || true
+  else
     cat <<EOF > "$SYSCTL_PATH"
-# NECO Multi-GRE Uncapped Optimizations (FOREIGN Endpoint)
+# NECO Multi-GRE Clean Config (FOREIGN)
 net.ipv4.conf.all.rp_filter = 0
 net.ipv4.conf.default.rp_filter = 0
-net.core.default_qdisc = fq
-net.ipv4.tcp_congestion_control = bbr
-net.core.netdev_max_backlog = 65536
-net.core.netdev_budget = 600
-net.core.somaxconn = 65535
-net.ipv4.tcp_max_syn_backlog = 65535
-net.core.rmem_default = 524288
-net.core.wmem_default = 524288
-net.core.rmem_max = 33554432
-net.core.wmem_max = 33554432
-net.ipv4.tcp_rmem = 4096 524288 33554432
-net.ipv4.tcp_wmem = 4096 524288 33554432
-net.ipv4.tcp_window_scaling = 1
-net.ipv4.tcp_sack = 1
-net.ipv4.tcp_timestamps = 1
-net.ipv4.tcp_no_metrics_save = 1
-net.ipv4.tcp_notsent_lowat = 131072
-net.ipv4.tcp_mtu_probing = 1
-net.ipv4.tcp_fastopen = 3
-net.ipv4.tcp_slow_start_after_idle = 0
+net.core.default_qdisc = $qdisc
+net.ipv4.tcp_congestion_control = $cc
 EOF
-    sysctl -p "$SYSCTL_PATH" >/dev/null 2>&1 || true
-
-    if [[ -n "$main_if" ]]; then
-      ip link set dev "$main_if" txqueuelen 5000 2>/dev/null || true
-      tc qdisc replace dev "$main_if" root fq 2>/dev/null || true
-    fi
-
-    def_route=$(ip -4 route show default | head -n 1 | sed -E 's/\binitcwnd [0-9]+\b//g; s/\binitrwnd [0-9]+\b//g' | xargs)
-    if [[ -n "$def_route" ]]; then
-      # shellcheck disable=SC2086
-      ip -4 route change $def_route initcwnd 32 initrwnd 32 2>/dev/null || true
-    fi
   fi
+
+  sysctl -p "$SYSCTL_PATH" >/dev/null 2>&1 || true
+}
+
+select_congestion_control() {
+  local cur_cc cur_qdisc avail_cc
+  modprobe tcp_bbr 2>/dev/null || true
+  cur_cc=$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null)
+  cur_qdisc=$(sysctl -n net.core.default_qdisc 2>/dev/null)
+  avail_cc=$(sysctl -n net.ipv4.tcp_available_congestion_control 2>/dev/null)
+
+  echo -e "\n${CYAN}--- انتخاب الگوریتم کنترل ازدحام (BBR / CUBIC) ---${RESET}"
+  echo -e "وضعیت فعلی سرور: ${GREEN}${cur_cc} + ${cur_qdisc}${RESET}"
+  echo -e "الگوریتم‌های پشتیبانی‌شده در کرنل: ${YELLOW}${avail_cc}${RESET}"
+  echo "-------------------------------------------------------------------"
+  echo -e "${GREEN}1 - BBR + fq (پیشنهادی برای سرعت دانلود بالا و گیم)${RESET}"
+  echo "    • مناسب برای سرور خارج و مسیرهای بین‌المللی دارای پکت‌لاس یا پینگ بالا."
+  echo "    • در زمان افت لحظه‌ای شبکه، سرعت دانلود را ناگهان نصف نمی‌کند و جیتر کمتری دارد."
+  echo ""
+  echo -e "${YELLOW}2 - CUBIC + fq_codel (استاندارد لینوکس / سرورهای مجازی محدود)${RESET}"
+  echo "    • مناسب برای سرورهایی که هسته آن‌ها از BBR پشتیبانی نمی‌کند (مثل OpenVZ/LXC)."
+  echo "    • اگر روی یک سرور خاص با BBR نوسان آپلود یا ناپایداری داشتید، این گزینه پایدارتر است."
+  echo "-------------------------------------------------------------------"
+  read -r -p "یک گزینه را انتخاب کنید (1 یا 2): " CC_CHOICE
+
+  local new_cc=""
+  if [[ "$CC_CHOICE" == "1" ]]; then
+    if ! echo "$avail_cc" | grep -qw "bbr"; then
+      echo -e "${RED}[!] هسته این سرور از BBR پشتیبانی نمی‌کند (احتمالاً مجازی‌سازی OpenVZ/LXC است).${RESET}"
+      echo -e "${YELLOW}[*] گزینه 2 (CUBIC) برای این سرور قابل استفاده است.${RESET}"
+      return
+    fi
+    new_cc="bbr"
+  elif [[ "$CC_CHOICE" == "2" ]]; then
+    new_cc="cubic"
+  else
+    echo -e "${RED}[!] انتخاب نامعتبر است.${RESET}"
+    return
+  fi
+
+  echo "CC_ALGO=\"$new_cc\"" > "$CC_CONF"
+
+  # Detect server role from existing tunnels (default to role 2 if none exist yet)
+  local detected_role="2"
+  shopt -s nullglob
+  for conf in "$CONFIG_DIR"/tun_*.conf; do
+    local LOCATION=""
+    # shellcheck disable=SC1090
+    source "$conf"
+    if [[ "$LOCATION" == "1" ]]; then
+      detected_role="1"
+      break
+    fi
+  done
+  shopt -u nullglob
+
+  optimize_kernel "$detected_role"
+  echo -e "${GREEN}[+] الگوریتم شبکه با موفقیت روی $(sysctl -n net.ipv4.tcp_congestion_control) + $(sysctl -n net.core.default_qdisc) تنظیم و دائمی شد.${RESET}"
 }
 
 remove_tunnel_runtime() {
@@ -170,11 +204,8 @@ apply_tunnel() {
 
   if [[ "$LOCATION" == "1" ]]; then
     ip tunnel add "$TUN_NAME" mode gre local "$IP_IRAN" remote "$IP_FOREIGN" ttl 255 key "$TUN_ID" || return 1
-    ip link set "$TUN_NAME" mtu "$MTU" txqueuelen 5000 up
+    ip link set "$TUN_NAME" mtu "$MTU" up
     ip addr add "${IP_LOCAL_IRAN}/30" dev "$TUN_NAME"
-
-    # Keep virtual tunnel on native noqueue to avoid double-queuing bottlenecks
-    tc qdisc del dev "$TUN_NAME" root 2>/dev/null || true
 
     optimize_kernel "1"
     sysctl -w "net.ipv4.conf.${TUN_NAME}.rp_filter=0" >/dev/null 2>&1 || true
@@ -185,7 +216,6 @@ apply_tunnel() {
     iptables -w -C FORWARD -i "$TUN_NAME" -j ACCEPT 2>/dev/null || iptables -w -A FORWARD -i "$TUN_NAME" -j ACCEPT
     iptables -w -C FORWARD -o "$TUN_NAME" -j ACCEPT 2>/dev/null || iptables -w -A FORWARD -o "$TUN_NAME" -j ACCEPT
 
-    # Explicit symmetric MSS clamping prevents upload/download fragmentation drops
     iptables -w -t mangle -C FORWARD -o "$TUN_NAME" -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --set-mss "$mss" 2>/dev/null || \
       iptables -w -t mangle -A FORWARD -o "$TUN_NAME" -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --set-mss "$mss"
     iptables -w -t mangle -C FORWARD -i "$TUN_NAME" -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --set-mss "$mss" 2>/dev/null || \
@@ -202,10 +232,8 @@ apply_tunnel() {
 
   elif [[ "$LOCATION" == "2" ]]; then
     ip tunnel add "$TUN_NAME" mode gre local "$IP_FOREIGN" remote "$IP_IRAN" ttl 255 key "$TUN_ID" || return 1
-    ip link set "$TUN_NAME" mtu "$MTU" txqueuelen 5000 up
+    ip link set "$TUN_NAME" mtu "$MTU" up
     ip addr add "${IP_LOCAL_FOREIGN}/30" dev "$TUN_NAME"
-
-    tc qdisc del dev "$TUN_NAME" root 2>/dev/null || true
 
     optimize_kernel "2"
     sysctl -w "net.ipv4.conf.${TUN_NAME}.rp_filter=0" >/dev/null 2>&1 || true
@@ -219,10 +247,17 @@ apply_tunnel() {
 
 restore_all() {
   shopt -s nullglob
-  for conf in "$CONFIG_DIR"/tun_*.conf; do
+  local files=("$CONFIG_DIR"/tun_*.conf)
+  shopt -u nullglob
+
+  if [[ ${#files[@]} -eq 0 ]]; then
+    optimize_kernel "2"
+    return
+  fi
+
+  for conf in "${files[@]}"; do
     apply_tunnel "$conf"
   done
-  shopt -u nullglob
 }
 
 add_tunnel() {
@@ -293,7 +328,7 @@ EOF
 
   if apply_tunnel "$conf"; then
     setup_systemd
-    echo -e "${GREEN}[+] Tunnel $TUN_NAME created, optimized & saved permanently!${RESET}"
+    echo -e "${GREEN}[+] Tunnel $TUN_NAME created & saved permanently!${RESET}"
     if [[ "$LOCATION" == "1" ]]; then
       echo -e "${YELLOW}    Local: $IP_LOCAL_IRAN  <->  Remote: $IP_LOCAL_FOREIGN | MTU: $MTU | Ports: $PORTS${RESET}"
     else
@@ -435,23 +470,15 @@ test_tunnel() {
   fi
 }
 
-check_optimizations() {
-  local main_if main_qdisc cwnd_info
-  main_if=$(ip -4 route show default | awk '/default/ {print $5; exit}')
-  main_qdisc=$(tc qdisc show dev "$main_if" 2>/dev/null | head -n 1 | awk '{print $2}')
-  cwnd_info=$(ip -4 route show default | head -n 1 | grep -oE 'initcwnd [0-9]+ initrwnd [0-9]+' || echo "default (10)")
-
-  echo -e "\n${CYAN}--- Kernel & Tunnel Optimization Status ---${RESET}"
+check_status() {
+  echo -e "\n${CYAN}--- Kernel & Tunnel Status ---${RESET}"
   echo -e "IP Forwarding:      ${GREEN}$(sysctl -n net.ipv4.ip_forward 2>/dev/null)${RESET}"
   echo -e "TCP Congestion:     ${GREEN}$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null)${RESET}"
   echo -e "Default Qdisc:      ${GREEN}$(sysctl -n net.core.default_qdisc 2>/dev/null)${RESET}"
-  echo -e "Main IF ($main_if):     Qdisc: ${GREEN}${main_qdisc:-default}${RESET} | Window: ${GREEN}${cwnd_info}${RESET}"
   echo -e "TCP Write Buffer:   ${GREEN}$(sysctl -n net.ipv4.tcp_wmem 2>/dev/null)${RESET}"
   echo -e "TCP Read Buffer:    ${GREEN}$(sysctl -n net.ipv4.tcp_rmem 2>/dev/null)${RESET}"
-  echo -e "No Metrics Save:    ${GREEN}$(sysctl -n net.ipv4.tcp_no_metrics_save 2>/dev/null)${RESET}"
-  echo -e "Conntrack Max:      ${GREEN}$(sysctl -n net.netfilter.nf_conntrack_max 2>/dev/null || echo 'N/A')${RESET}"
   echo ""
-  echo -e "${CYAN}Active NECO Interfaces (MTU & Queue):${RESET}"
+  echo -e "${CYAN}Active NECO Interfaces:${RESET}"
   shopt -s nullglob
   local found=0
   for conf in "$CONFIG_DIR"/tun_*.conf; do
@@ -460,10 +487,9 @@ check_optimizations() {
     source "$conf"
     if ip link show "$TUN_NAME" >/dev/null 2>&1; then
       found=1
-      local cur_mtu cur_qdisc
+      local cur_mtu
       cur_mtu=$(ip -o link show "$TUN_NAME" | awk '{for(i=1;i<=NF;i++) if($i=="mtu") print $(i+1)}')
-      cur_qdisc=$(tc qdisc show dev "$TUN_NAME" 2>/dev/null | head -n 1 | awk '{print $2}')
-      echo -e "  ${YELLOW}${TUN_NAME}${RESET} -> MTU: ${GREEN}${cur_mtu}${RESET} | Qdisc: ${GREEN}${cur_qdisc:-noqueue}${RESET}"
+      echo -e "  ${YELLOW}${TUN_NAME}${RESET} -> MTU: ${GREEN}${cur_mtu}${RESET}"
     fi
   done
   shopt -u nullglob
@@ -481,9 +507,10 @@ self_install
 setup_systemd
 
 while true; do
+  ACTIVE_CC=$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null | tr '[:lower:]' '[:upper:]')
   echo -e "${CYAN}"
   echo "========================================="
-  echo "    NECO Multi-GRE Manager (Uncapped)"
+  echo "        NECO Multi-GRE Manager"
   echo "========================================="
   echo -e "${RESET}"
   echo "1 - Add New Tunnel (Auto-Persistent)"
@@ -492,7 +519,8 @@ while true; do
   echo "4 - Test Tunnel Connection"
   echo "5 - Restart / Reapply All Tunnels"
   echo "6 - Delete a Tunnel"
-  echo "7 - Check Optimization Status"
+  echo "7 - Check Kernel & Tunnel Status"
+  echo -e "8 - Switch BBR / CUBIC ${YELLOW}[Active: ${ACTIVE_CC}]${RESET}"
   echo "0 - Exit"
   echo ""
   read -r -p "Select an option: " CHOICE
@@ -502,9 +530,10 @@ while true; do
     2) list_tunnels ;;
     3) edit_ports ;;
     4) test_tunnel ;;
-    5) restore_all && echo -e "${GREEN}[+] All saved tunnels reapplied & uncapped.${RESET}" ;;
+    5) restore_all && echo -e "${GREEN}[+] All saved tunnels reapplied.${RESET}" ;;
     6) delete_tunnel ;;
-    7) check_optimizations ;;
+    7) check_status ;;
+    8) select_congestion_control ;;
     0) exit 0 ;;
     *) echo -e "${RED}[!] Invalid option.${RESET}" ;;
   esac
