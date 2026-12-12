@@ -517,6 +517,7 @@ remove_tunnel_runtime() {
   source "$conf"
   MTU="${MTU:-$DEFAULT_MTU}"
   local mss=$((MTU - 80))
+  local rt_table=$((1000 + TUN_ID))
 
   if [[ "$LOCATION" == "1" ]]; then
     clear_nat_tag "$TUN_NAME"
@@ -541,6 +542,12 @@ remove_tunnel_runtime() {
     while iptables -w -t mangle -D POSTROUTING -o "$TUN_NAME" -m length --length 0:256 -j TOS --set-tos Minimize-Delay 2>/dev/null; do :; done
   fi
 
+  # Clean Real-IP Policy Routing rules if present
+  while iptables -w -t mangle -D PREROUTING -i "$TUN_NAME" -j CONNMARK --set-mark "$rt_table" 2>/dev/null; do :; done
+  while iptables -w -t mangle -D OUTPUT -m connmark --mark "$rt_table" -j CONNMARK --restore-mark 2>/dev/null; do :; done
+  while ip rule del fwmark "$rt_table" table "$rt_table" 2>/dev/null; do :; done
+  ip route flush table "$rt_table" 2>/dev/null || true
+
   tc qdisc del dev "$TUN_NAME" root 2>/dev/null || true
   ip link set "$TUN_NAME" down 2>/dev/null || true
   ip link del "$TUN_NAME" 2>/dev/null || true
@@ -549,11 +556,13 @@ remove_tunnel_runtime() {
 
 apply_tunnel() {
   local conf="$1"
-  local TUN_ID="" TUN_NAME="" LOCATION="" IP_IRAN="" IP_FOREIGN="" IP_LOCAL_IRAN="" IP_LOCAL_FOREIGN="" PORTS="" MTU=""
+  local TUN_ID="" TUN_NAME="" LOCATION="" IP_IRAN="" IP_FOREIGN="" IP_LOCAL_IRAN="" IP_LOCAL_FOREIGN="" PORTS="" MTU="" REAL_IP=""
   # shellcheck disable=SC1090
   source "$conf"
   MTU="${MTU:-$DEFAULT_MTU}"
+  REAL_IP="${REAL_IP:-0}"
   local mss=$((MTU - 80))
+  local rt_table=$((1000 + TUN_ID))
 
   remove_tunnel_runtime "$conf"
 
@@ -597,10 +606,19 @@ apply_tunnel() {
 
     apply_port_rules "$TUN_NAME" "$IP_LOCAL_FOREIGN" "$PORTS"
 
-    iptables -w -t nat -C POSTROUTING -o "$TUN_NAME" -j SNAT --to-source "$IP_LOCAL_IRAN" 2>/dev/null || \
-      iptables -w -t nat -A POSTROUTING -o "$TUN_NAME" -j SNAT --to-source "$IP_LOCAL_IRAN"
+    if [[ "$REAL_IP" != "1" ]]; then
+      iptables -w -t nat -C POSTROUTING -o "$TUN_NAME" -j SNAT --to-source "$IP_LOCAL_IRAN" 2>/dev/null || \
+        iptables -w -t nat -A POSTROUTING -o "$TUN_NAME" -j SNAT --to-source "$IP_LOCAL_IRAN"
+    fi
   else
     iptables -w -t mangle -A POSTROUTING -o "$TUN_NAME" -m length --length 0:256 -j TOS --set-tos Minimize-Delay 2>/dev/null || true
+
+    if [[ "$REAL_IP" == "1" ]]; then
+      iptables -w -t mangle -A PREROUTING -i "$TUN_NAME" -j CONNMARK --set-mark "$rt_table"
+      iptables -w -t mangle -A OUTPUT -m connmark --mark "$rt_table" -j CONNMARK --restore-mark
+      ip rule add fwmark "$rt_table" table "$rt_table"
+      ip route replace default dev "$TUN_NAME" table "$rt_table"
+    fi
 
     iptables -w -C INPUT ! -i NECO+ -p icmp -j DROP 2>/dev/null || \
       iptables -w -A INPUT ! -i NECO+ -p icmp -j DROP
@@ -931,6 +949,15 @@ add_tunnel() {
     fi
   fi
 
+  echo -e "\nSelect IP Forwarding Mode (must match on BOTH IRAN & FOREIGN):"
+  echo -e "1 - ${YELLOW}SNAT Mode (Default)${RESET}            -> استاندارد (آی‌پی تانل به خارج می‌رسد)"
+  echo -e "2 - ${CYAN}Real-IP Mode (3x-ui IP Limit)${RESET} -> انتقال آی‌پی واقعی کاربر به خارج (مخصوص محدودیت کاربر)"
+  read -r -p "Enter mode (1 or 2) [Default: 1]: " MODE_CHOICE
+  MODE_CHOICE="${MODE_CHOICE:-1}"
+
+  local REAL_IP="0"
+  [[ "$MODE_CHOICE" == "2" ]] && REAL_IP="1"
+
   local TUN_NAME="NECO-${TUN_ID}"
   local IP_LOCAL_FOREIGN="10.10.${TUN_ID}.1"
   local IP_LOCAL_IRAN="10.10.${TUN_ID}.2"
@@ -945,11 +972,14 @@ IP_LOCAL_IRAN="$IP_LOCAL_IRAN"
 IP_LOCAL_FOREIGN="$IP_LOCAL_FOREIGN"
 PORTS="$PORTS"
 MTU="$MTU"
+REAL_IP="$REAL_IP"
 EOF
 
   if apply_tunnel "$conf"; then
     setup_systemd
-    echo -e "${GREEN}[+] Tunnel $TUN_NAME created with full Kernel QoS, RPS/XPS, NIC Qdisc & Conntrack tuning!${RESET}"
+    local mode_txt="SNAT"
+    [[ "$REAL_IP" == "1" ]] && mode_txt="Real-IP (3x-ui IP Limit Ready)"
+    echo -e "${GREEN}[+] Tunnel $TUN_NAME created [${mode_txt}] with full Kernel optimizations!${RESET}"
     if [[ "$LOCATION" == "1" ]]; then
       echo -e "${YELLOW}    Local: $IP_LOCAL_IRAN <-> Remote: $IP_LOCAL_FOREIGN | MTU: $MTU | Ports: $PORTS${RESET}"
     else
@@ -973,16 +1003,23 @@ list_tunnels() {
     return 1
   fi
 
-  printf "%-4s %-9s %-8s %-16s %-13s %-5s %-16s %-15s %-6s\n" "ID" "NAME" "ROLE" "PEER IP" "LOCAL TUN" "MTU" "PORTS" "TRAFFIC(RX/TX)" "STATUS"
-  echo "-------------------------------------------------------------------------------------------------------"
+  printf "%-4s %-9s %-8s %-9s %-16s %-13s %-5s %-15s %-14s %-6s\n" "ID" "NAME" "ROLE" "MODE" "PEER IP" "LOCAL TUN" "MTU" "PORTS" "TRAFFIC" "STATUS"
+  echo "----------------------------------------------------------------------------------------------------------------"
 
   for conf in "${files[@]}"; do
-    local TUN_ID="" TUN_NAME="" LOCATION="" IP_IRAN="" IP_FOREIGN="" IP_LOCAL_IRAN="" IP_LOCAL_FOREIGN="" PORTS="" MTU=""
+    local TUN_ID="" TUN_NAME="" LOCATION="" IP_IRAN="" IP_FOREIGN="" IP_LOCAL_IRAN="" IP_LOCAL_FOREIGN="" PORTS="" MTU="" REAL_IP=""
     # shellcheck disable=SC1090
     source "$conf"
     MTU="${MTU:-$DEFAULT_MTU}"
+    REAL_IP="${REAL_IP:-0}"
 
-    local role peer_ip local_tun ports_disp status traffic_disp
+    local role peer_ip local_tun ports_disp status traffic_disp mode_disp
+    if [[ "$REAL_IP" == "1" ]]; then
+      mode_disp="REAL-IP"
+    else
+      mode_disp="SNAT"
+    fi
+
     if [[ "$LOCATION" == "1" ]]; then
       role="IRAN"
       peer_ip="$IP_FOREIGN"
@@ -1006,7 +1043,7 @@ list_tunnels() {
       traffic_disp="-"
     fi
 
-    printf "%-4s %-9s %-8s %-16s %-13s %-5s %-16s %-15s %b\n" "$TUN_ID" "$TUN_NAME" "$role" "$peer_ip" "$local_tun" "$MTU" "$ports_disp" "$traffic_disp" "$status"
+    printf "%-4s %-9s %-8s %-9s %-16s %-13s %-5s %-15s %-14s %b\n" "$TUN_ID" "$TUN_NAME" "$role" "$mode_disp" "$peer_ip" "$local_tun" "$MTU" "$ports_disp" "$traffic_disp" "$status"
   done
   return 0
 }
@@ -1069,7 +1106,7 @@ edit_mtu() {
   MTU="${MTU:-$DEFAULT_MTU}"
 
   echo -e "Current MTU for ${CYAN}$TUN_NAME${RESET}: ${YELLOW}$MTU${RESET}"
-  read -r -p "Enter NEW MTU (1280-1472, e.g. 1380 or 1400 or 1440): " NEW_MTU
+  read -r -p "Enter NEW MTU (1280-1472, e.g. 1360 or 1400 or 1440): " NEW_MTU
   if ! [[ "$NEW_MTU" =~ ^[0-9]+$ ]] || (( NEW_MTU < 1280 || NEW_MTU > 1472 )); then
     echo -e "${RED}[!] MTU must be between 1280 and 1472.${RESET}"
     return
@@ -1084,6 +1121,43 @@ edit_mtu() {
 
   if apply_tunnel "$conf"; then
     echo -e "${GREEN}[+] MTU updated for $TUN_NAME -> $NEW_MTU (MSS auto-adjusted to $((NEW_MTU - 80)))${RESET}"
+  else
+    echo -e "${RED}[!] Failed to reapply tunnel $TUN_NAME.${RESET}"
+  fi
+}
+
+toggle_real_ip() {
+  list_tunnels || return
+  echo ""
+  read -r -p "Enter Tunnel ID to toggle Real-IP / SNAT mode: " TUN_ID
+  local conf="$CONFIG_DIR/tun_${TUN_ID}.conf"
+
+  if [[ ! -f "$conf" ]]; then
+    echo -e "${RED}[!] Tunnel ID $TUN_ID not found.${RESET}"
+    return
+  fi
+
+  local TUN_NAME="" REAL_IP=""
+  # shellcheck disable=SC1090
+  source "$conf"
+  REAL_IP="${REAL_IP:-0}"
+
+  local new_mode="1" mode_label="Real-IP Mode (انتقال آی‌پی واقعی کاربر)"
+  if [[ "$REAL_IP" == "1" ]]; then
+    new_mode="0"
+    mode_label="SNAT Mode (حالت استاندارد)"
+  fi
+
+  remove_tunnel_runtime "$conf"
+  if grep -q '^REAL_IP=' "$conf"; then
+    sed -i "s|^REAL_IP=.*|REAL_IP=\"$new_mode\"|" "$conf"
+  else
+    echo "REAL_IP=\"$new_mode\"" >> "$conf"
+  fi
+
+  if apply_tunnel "$conf"; then
+    echo -e "${GREEN}[+] $TUN_NAME switched to ${mode_label}!${RESET}"
+    echo -e "${YELLOW}[*] مهم: حتماً همین گزینه را روی سرور مقابل (ایران و خارج) هم اجرا کنید تا حالت هر دو سمت یکسان باشد.${RESET}"
   else
     echo -e "${RED}[!] Failed to reapply tunnel $TUN_NAME.${RESET}"
   fi
@@ -1247,17 +1321,18 @@ check_status() {
   shopt -s nullglob
   local found=0
   for conf in "$CONFIG_DIR"/tun_*.conf; do
-    local TUN_NAME=""
+    local TUN_NAME="" REAL_IP=""
     # shellcheck disable=SC1090
     source "$conf"
     if ip link show "$TUN_NAME" >/dev/null 2>&1; then
       found=1
-      local cur_mtu tx_q rps_val qdisc_root
+      local cur_mtu tx_q rps_val qdisc_root mode_badge="SNAT"
+      [[ "${REAL_IP:-0}" == "1" ]] && mode_badge="REAL-IP"
       cur_mtu=$(ip -o link show "$TUN_NAME" | awk '{for(i=1;i<=NF;i++) if($i=="mtu") print $(i+1)}')
       tx_q=$(cat "/sys/class/net/${TUN_NAME}/tx_queue_len" 2>/dev/null || echo "N/A")
       rps_val=$(cat "/sys/class/net/${TUN_NAME}/queues/rx-0/rps_cpus" 2>/dev/null || echo "N/A")
       qdisc_root=$(tc qdisc show dev "$TUN_NAME" 2>/dev/null | awk 'NR==1{print $2}')
-      echo -e "  ${YELLOW}${TUN_NAME}${RESET} -> MTU: ${GREEN}${cur_mtu}${RESET} | TXQ: ${GREEN}${tx_q}${RESET} | Qdisc: ${GREEN}${qdisc_root:-noqueue}${RESET} | RPS/XPS: ${GREEN}${rps_val}${RESET}"
+      echo -e "  ${YELLOW}${TUN_NAME}${RESET} [${GREEN}${mode_badge}${RESET}] -> MTU: ${GREEN}${cur_mtu}${RESET} | TXQ: ${GREEN}${tx_q}${RESET} | Qdisc: ${GREEN}${qdisc_root:-noqueue}${RESET} | RPS/XPS: ${GREEN}${rps_val}${RESET}"
     fi
   done
   shopt -u nullglob
@@ -1286,17 +1361,18 @@ while true; do
   echo "========================================="
   echo -e "${RESET}"
   echo -e "0  - ${GREEN}Connection, MTU & Speed Test (تست اتصال و سرعت ترکیبی)${RESET}"
-  echo "1  - Add New Tunnel (Supports Port Map 9091>443)"
-  echo "2  - List Tunnels, Traffic & Status"
+  echo "1  - Add New Tunnel (Supports Port Map & Real-IP)"
+  echo "2  - List Tunnels, Mode, Traffic & Status"
   echo "3  - Edit Tunnel Ports (IRAN)"
   echo "4  - Edit Tunnel MTU (Auto-MSS)"
-  echo "5  - Bulk Update Server IP (IRAN / FOREIGN)"
-  echo "6  - Test Saved Tunnel Connection"
-  echo "7  - Restart / Reapply All Tunnels"
-  echo -e "8  - Switch CUBIC / BBR ${YELLOW}[Active: ${ACTIVE_CC}]${RESET}"
-  echo "9  - Watchdog & Smart Failover (نگهبان خودکار و سوئیچ پشتیبان)"
-  echo "10 - Check Performance & Kernel Status"
-  echo "11 - Delete a Tunnel"
+  echo -e "5  - ${CYAN}Toggle Real-IP / SNAT Mode (محدودیت کاربر 3x-ui)${RESET}"
+  echo "6  - Bulk Update Server IP (IRAN / FOREIGN)"
+  echo "7  - Test Saved Tunnel Connection"
+  echo "8  - Restart / Reapply All Tunnels"
+  echo -e "9  - Switch CUBIC / BBR ${YELLOW}[Active: ${ACTIVE_CC}]${RESET}"
+  echo "10 - Watchdog & Smart Failover (نگهبان خودکار و سوئیچ پشتیبان)"
+  echo "11 - Check Performance & Kernel Status"
+  echo "12 - Delete a Tunnel"
   echo "99 - Exit"
   echo ""
   read -r -p "Select an option: " CHOICE
@@ -1307,13 +1383,14 @@ while true; do
     2) list_tunnels ;;
     3) edit_ports ;;
     4) edit_mtu ;;
-    5) bulk_update_ip ;;
-    6) test_tunnel ;;
-    7) restore_all && echo -e "${GREEN}[+] All saved tunnels reapplied with full kernel optimizations.${RESET}" ;;
-    8) select_congestion_control ;;
-    9) manage_watchdog ;;
-    10) check_status ;;
-    11) delete_tunnel ;;
+    5) toggle_real_ip ;;
+    6) bulk_update_ip ;;
+    7) test_tunnel ;;
+    8) restore_all && echo -e "${GREEN}[+] All saved tunnels reapplied with full kernel optimizations.${RESET}" ;;
+    9) select_congestion_control ;;
+    10) manage_watchdog ;;
+    11) check_status ;;
+    12) delete_tunnel ;;
     99) exit 0 ;;
     *) echo -e "${RED}[!] Invalid option.${RESET}" ;;
   esac
