@@ -9,6 +9,7 @@ RESET='\033[0m'
 CONFIG_DIR="/etc/neco-gre"
 CC_CONF="$CONFIG_DIR/cc.conf"
 BIN_PATH="/usr/local/bin/neco-gre"
+MUX_BIN="/usr/local/bin/neco-backhaul"
 SERVICE_PATH="/etc/systemd/system/neco-gre.service"
 WATCHDOG_SERVICE="/etc/systemd/system/neco-watchdog.service"
 WATCHDOG_LOG="/var/log/neco-watchdog.log"
@@ -48,10 +49,8 @@ get_saved_cc() {
   if [[ -n "$CC_ALGO" ]]; then
     echo "$CC_ALGO"
   elif [[ "$role" == "1" ]]; then
-    # IRAN default: CUBIC avoids international uplink policer drops
     echo "cubic"
   else
-    # FOREIGN default: BBR maximizes international downlink throughput
     echo "bbr"
   fi
 }
@@ -106,7 +105,7 @@ setup_systemd() {
   if [[ ! -f "$SERVICE_PATH" ]]; then
     cat <<EOF > "$SERVICE_PATH"
 [Unit]
-Description=NECO Persistent GRE Tunnels Manager
+Description=NECO Persistent Multi-Transport Tunnels Manager
 After=network-online.target
 Wants=network-online.target
 
@@ -120,6 +119,57 @@ WantedBy=multi-user.target
 EOF
     systemctl daemon-reload
     systemctl enable neco-gre.service >/dev/null 2>&1
+  fi
+}
+
+ensure_mux_binary() {
+  if [[ -x "$MUX_BIN" ]]; then
+    return 0
+  fi
+
+  local arch garch
+  arch=$(uname -m)
+  case "$arch" in
+    x86_64|amd64) garch="amd64" ;;
+    aarch64|arm64) garch="arm64" ;;
+    *)
+      echo -e "${RED}[!] Unsupported CPU architecture for TCP Mux: $arch${RESET}"
+      return 1
+      ;;
+  esac
+
+  echo -e "${YELLOW}[*] Downloading TCP Mux (Backhaul) engine for linux_${garch}...${RESET}"
+  local asset="backhaul_linux_${garch}.tar.gz"
+  local urls=(
+    "https://github.com/Musixal/Backhaul/releases/latest/download/${asset}"
+    "https://ghfast.top/https://github.com/Musixal/Backhaul/releases/latest/download/${asset}"
+    "https://gh-proxy.com/https://github.com/Musixal/Backhaul/releases/latest/download/${asset}"
+  )
+
+  rm -rf /tmp/neco-mux-dl
+  mkdir -p /tmp/neco-mux-dl
+
+  local downloaded=0
+  for u in "${urls[@]}"; do
+    if curl -fsSL --connect-timeout 10 --max-time 45 "$u" -o "/tmp/neco-mux-dl/${asset}" 2>/dev/null; then
+      if tar -xzf "/tmp/neco-mux-dl/${asset}" -C /tmp/neco-mux-dl 2>/dev/null && [[ -f /tmp/neco-mux-dl/backhaul ]]; then
+        mv /tmp/neco-mux-dl/backhaul "$MUX_BIN"
+        chmod +x "$MUX_BIN"
+        downloaded=1
+        break
+      fi
+    fi
+  done
+
+  rm -rf /tmp/neco-mux-dl
+
+  if [[ "$downloaded" -eq 1 ]]; then
+    echo -e "${GREEN}[+] TCP Mux engine installed successfully at $MUX_BIN${RESET}"
+    return 0
+  else
+    echo -e "${RED}[!] Failed to download TCP Mux binary (GitHub unreachable).${RESET}"
+    echo -e "${YELLOW}[*] You can manually place the backhaul binary at: $MUX_BIN and run chmod +x $MUX_BIN${RESET}"
+    return 1
   fi
 }
 
@@ -285,7 +335,6 @@ pre_tunnel_test() {
       return
     fi
 
-    # Hybrid mode: FOREIGN uses BBR + fq
     set_temp_cc "bbr" || echo -e "${YELLOW}[!] کرنل این سرور از BBR پشتیبانی نمی‌کند؛ روی CUBIC اجرا می‌شود.${RESET}"
 
     local f_mtu
@@ -321,7 +370,6 @@ pre_tunnel_test() {
       return
     fi
 
-    # Hybrid mode: IRAN uses CUBIC + fq_codel
     set_temp_cc "cubic"
 
     echo -e "\n${YELLOW}[1/3] در حال پیدا کردن بهترین MTU مسیر بین دو سرور...${RESET}"
@@ -349,7 +397,7 @@ pre_tunnel_test() {
     if ! ping -I NECO-TEST -c 3 -W 2 10.254.254.1 >/dev/null 2>&1; then
       echo -e "${RED}[!] پینگ داخل GRE برقرار نشد!${RESET}"
       echo -e "${YELLOW}    • مطمئن شوید گزینه 0 -> 1 روی سرور خارج در حال اجراست.${RESET}"
-      echo -e "${YELLOW}    • اگر روی خارج فعال است، یعنی دیتاسنتر پروتکل GRE (شماره ۴۷) را مسدود کرده است.${RESET}"
+      echo -e "${YELLOW}    • اگر روی خارج فعال است، یعنی دیتاسنتر پروتکل GRE (شماره ۴۷) را مسدود کرده است (از گزینه 1 -> GRE over UDP یا TCP Mux استفاده کنید).${RESET}"
       cleanup_test_tunnel
       return
     fi
@@ -404,13 +452,97 @@ apply_port_rules() {
   fi
 }
 
+build_mux_toml() {
+  local toml_path="$1"
+  local location="$2"
+  local ip_iran="$3"
+  local mux_port="$4"
+  local mux_token="$5"
+  local mux_con="$6"
+  local ports_str="$7"
+
+  if [[ "$location" == "1" ]]; then
+    cat <<EOF > "$toml_path"
+[server]
+bind_addr = "0.0.0.0:${mux_port}"
+transport = "tcpmux"
+token = "${mux_token}"
+keepalive_period = 75
+nodelay = true
+heartbeat = 40
+channel_size = 2048
+mux_con = ${mux_con}
+mux_version = 2
+mux_framesize = 32768
+mux_recievebuffer = 4194304
+mux_streambuffer = 2000000
+sniffer = false
+web_port = 0
+log_level = "info"
+ports = [
+EOF
+    IFS=',' read -ra items <<< "$ports_str"
+    local total=${#items[@]}
+    local idx=0
+    for item in "${items[@]}"; do
+      ((idx++))
+      [[ -z "$item" ]] && continue
+      local formatted="$item"
+      if [[ "$formatted" == *">"* ]]; then
+        formatted="${formatted/>/=}"
+      elif [[ "$formatted" == *":"* ]]; then
+        formatted="${formatted/:/-}"
+      fi
+      if (( idx < total )); then
+        echo "  \"${formatted}\"," >> "$toml_path"
+      else
+        echo "  \"${formatted}\"" >> "$toml_path"
+      fi
+    done
+    echo "]" >> "$toml_path"
+  else
+    cat <<EOF > "$toml_path"
+[client]
+remote_addr = "${ip_iran}:${mux_port}"
+transport = "tcpmux"
+token = "${mux_token}"
+connection_pool = ${mux_con}
+aggressive_pool = false
+keepalive_period = 75
+dial_timeout = 10
+nodelay = true
+retry_interval = 3
+mux_version = 2
+mux_framesize = 32768
+mux_recievebuffer = 4194304
+mux_streambuffer = 2000000
+sniffer = false
+web_port = 0
+log_level = "info"
+EOF
+  fi
+}
+
 remove_tunnel_runtime() {
   local conf="$1"
-  local TUN_ID="" TUN_NAME="" LOCATION="" IP_IRAN="" IP_FOREIGN="" IP_LOCAL_IRAN="" IP_LOCAL_FOREIGN="" PORTS="" MTU=""
+  local TUN_ID="" TUN_NAME="" TRANSPORT="" LOCATION="" IP_IRAN="" IP_FOREIGN="" IP_LOCAL_IRAN="" IP_LOCAL_FOREIGN="" PORTS="" MTU="" FOU_PORT="" MUX_PORT=""
   # shellcheck disable=SC1090
   source "$conf"
+  TRANSPORT="${TRANSPORT:-gre}"
   MTU="${MTU:-$DEFAULT_MTU}"
   local mss=$((MTU - 80))
+
+  if [[ "$TRANSPORT" == "tcpmux" ]]; then
+    local svc="neco-mux-${TUN_ID}.service"
+    systemctl stop "$svc" 2>/dev/null || true
+    systemctl disable "$svc" 2>/dev/null || true
+    rm -f "/etc/systemd/system/${svc}" "$CONFIG_DIR/mux_${TUN_ID}.toml"
+    systemctl daemon-reload 2>/dev/null || true
+    if [[ "$LOCATION" == "1" && -n "$MUX_PORT" ]]; then
+      while iptables -w -D INPUT -p tcp --dport "$MUX_PORT" -j ACCEPT 2>/dev/null; do :; done
+    fi
+    return 0
+  fi
 
   if [[ "$LOCATION" == "1" ]]; then
     iptables-save -t nat 2>/dev/null | grep -E "^-A PREROUTING .*--comment \"?${TUN_NAME}\"?([[:space:]]|$)" | sed 's/^-A /-D /' | while read -r rule; do
@@ -440,30 +572,132 @@ remove_tunnel_runtime() {
   tc qdisc del dev "$TUN_NAME" root 2>/dev/null || true
   ip link set "$TUN_NAME" down 2>/dev/null || true
   ip tunnel del "$TUN_NAME" 2>/dev/null || true
+
+  if [[ "$TRANSPORT" == "fou" && -n "$FOU_PORT" ]]; then
+    local port_in_use=0
+    shopt -s nullglob
+    for other in "$CONFIG_DIR"/tun_*.conf; do
+      [[ "$other" == "$conf" ]] && continue
+      local o_tr="" o_fp=""
+      o_tr=$(grep -E '^TRANSPORT=' "$other" | cut -d'"' -f2)
+      o_fp=$(grep -E '^FOU_PORT=' "$other" | cut -d'"' -f2)
+      if [[ "$o_tr" == "fou" && "$o_fp" == "$FOU_PORT" ]]; then
+        port_in_use=1
+        break
+      fi
+    done
+    shopt -u nullglob
+
+    if [[ "$port_in_use" -eq 0 ]]; then
+      ip fou del port "$FOU_PORT" 2>/dev/null || true
+      while iptables -w -D INPUT -p udp --dport "$FOU_PORT" -j ACCEPT 2>/dev/null; do :; done
+      while iptables -w -t raw -D PREROUTING -p udp --dport "$FOU_PORT" -j NOTRACK 2>/dev/null; do :; done
+      while iptables -w -t raw -D OUTPUT -p udp --sport "$FOU_PORT" -j NOTRACK 2>/dev/null; do :; done
+    fi
+  fi
 }
 
 apply_tunnel() {
   local conf="$1"
-  local TUN_ID="" TUN_NAME="" LOCATION="" IP_IRAN="" IP_FOREIGN="" IP_LOCAL_IRAN="" IP_LOCAL_FOREIGN="" PORTS="" MTU=""
+  local TUN_ID="" TUN_NAME="" TRANSPORT="" LOCATION="" IP_IRAN="" IP_FOREIGN="" IP_LOCAL_IRAN="" IP_LOCAL_FOREIGN="" PORTS="" MTU="" FOU_PORT="" MUX_PORT="" MUX_CON="" MUX_TOKEN=""
   # shellcheck disable=SC1090
   source "$conf"
+  TRANSPORT="${TRANSPORT:-gre}"
   MTU="${MTU:-$DEFAULT_MTU}"
   local mss=$((MTU - 80))
 
+  if [[ "$TRANSPORT" == "tcpmux" ]]; then
+    ensure_mux_binary || return 1
+    optimize_kernel "$LOCATION"
+
+    MUX_PORT="${MUX_PORT:-$((3080 + TUN_ID))}"
+    MUX_CON="${MUX_CON:-8}"
+    MUX_TOKEN="${MUX_TOKEN:-neco_mux_${TUN_ID}}"
+
+    local toml_path="$CONFIG_DIR/mux_${TUN_ID}.toml"
+    local svc_name="neco-mux-${TUN_ID}.service"
+    local svc_path="/etc/systemd/system/${svc_name}"
+
+    build_mux_toml "$toml_path" "$LOCATION" "$IP_IRAN" "$MUX_PORT" "$MUX_TOKEN" "$MUX_CON" "$PORTS"
+
+    if [[ "$LOCATION" == "1" ]]; then
+      iptables -w -C INPUT -p tcp --dport "$MUX_PORT" -j ACCEPT 2>/dev/null || \
+        iptables -w -I INPUT -p tcp --dport "$MUX_PORT" -j ACCEPT
+    else
+      iptables -w -C INPUT ! -i NECO+ -p icmp -j DROP 2>/dev/null || \
+        iptables -w -A INPUT ! -i NECO+ -p icmp -j DROP
+    fi
+
+    cat <<EOF > "$svc_path"
+[Unit]
+Description=NECO TCP-Mux Tunnel (${TUN_NAME})
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=$MUX_BIN -c $toml_path
+Restart=always
+RestartSec=3
+LimitNOFILE=1048576
+
+[Install]
+WantedBy=multi-user.target
+EOF
+    systemctl daemon-reload
+    systemctl enable "$svc_name" >/dev/null 2>&1
+    systemctl restart "$svc_name"
+    sleep 1
+    systemctl is-active --quiet "$svc_name"
+    return $?
+  fi
+
   modprobe ip_gre 2>/dev/null || true
+  if [[ "$TRANSPORT" == "fou" ]]; then
+    modprobe fou 2>/dev/null || {
+      echo -e "${RED}[!] Kernel module 'fou' is not available on this server.${RESET}"
+      return 1
+    }
+  fi
+
   remove_tunnel_runtime "$conf"
 
-  iptables -w -C INPUT -p gre -j ACCEPT 2>/dev/null || iptables -w -I INPUT -p gre -j ACCEPT
+  local local_ip remote_ip tun_local_ip
+  if [[ "$LOCATION" == "1" ]]; then
+    local_ip="$IP_IRAN"
+    remote_ip="$IP_FOREIGN"
+    tun_local_ip="$IP_LOCAL_IRAN"
+  else
+    local_ip="$IP_FOREIGN"
+    remote_ip="$IP_IRAN"
+    tun_local_ip="$IP_LOCAL_FOREIGN"
+  fi
+
+  if [[ "$TRANSPORT" == "fou" ]]; then
+    FOU_PORT="${FOU_PORT:-4500}"
+    iptables -w -C INPUT -p udp --dport "$FOU_PORT" -j ACCEPT 2>/dev/null || \
+      iptables -w -I INPUT -p udp --dport "$FOU_PORT" -j ACCEPT
+    iptables -w -t raw -C PREROUTING -p udp --dport "$FOU_PORT" -j NOTRACK 2>/dev/null || \
+      iptables -w -t raw -I PREROUTING 1 -p udp --dport "$FOU_PORT" -j NOTRACK
+    iptables -w -t raw -C OUTPUT -p udp --sport "$FOU_PORT" -j NOTRACK 2>/dev/null || \
+      iptables -w -t raw -I OUTPUT 1 -p udp --sport "$FOU_PORT" -j NOTRACK
+
+    ip fou add port "$FOU_PORT" ipproto 47 2>/dev/null || true
+    ip tunnel add "$TUN_NAME" mode gre local "$local_ip" remote "$remote_ip" ttl 255 key "$TUN_ID" \
+      encap fou encap-sport "$FOU_PORT" encap-dport "$FOU_PORT" || return 1
+  else
+    iptables -w -C INPUT -p gre -j ACCEPT 2>/dev/null || iptables -w -I INPUT -p gre -j ACCEPT
+    ip tunnel add "$TUN_NAME" mode gre local "$local_ip" remote "$remote_ip" ttl 255 key "$TUN_ID" || return 1
+  fi
+
+  ip link set "$TUN_NAME" mtu "$MTU" up
+  ip addr add "${tun_local_ip}/30" dev "$TUN_NAME"
+
+  optimize_kernel "$LOCATION"
+  apply_rps "$TUN_NAME"
+  sysctl -w "net.ipv4.conf.${TUN_NAME}.rp_filter=0" >/dev/null 2>&1 || true
 
   if [[ "$LOCATION" == "1" ]]; then
-    ip tunnel add "$TUN_NAME" mode gre local "$IP_IRAN" remote "$IP_FOREIGN" ttl 255 key "$TUN_ID" || return 1
-    ip link set "$TUN_NAME" mtu "$MTU" up
-    ip addr add "${IP_LOCAL_IRAN}/30" dev "$TUN_NAME"
-
-    optimize_kernel "1"
-    apply_rps "$TUN_NAME"
-    sysctl -w "net.ipv4.conf.${TUN_NAME}.rp_filter=0" >/dev/null 2>&1 || true
-
     iptables -w -C FORWARD -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT 2>/dev/null || \
       iptables -w -I FORWARD 1 -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
 
@@ -482,16 +716,7 @@ apply_tunnel() {
 
     iptables -w -t nat -C POSTROUTING -o "$TUN_NAME" -j SNAT --to-source "$IP_LOCAL_IRAN" 2>/dev/null || \
       iptables -w -t nat -A POSTROUTING -o "$TUN_NAME" -j SNAT --to-source "$IP_LOCAL_IRAN"
-
-  elif [[ "$LOCATION" == "2" ]]; then
-    ip tunnel add "$TUN_NAME" mode gre local "$IP_FOREIGN" remote "$IP_IRAN" ttl 255 key "$TUN_ID" || return 1
-    ip link set "$TUN_NAME" mtu "$MTU" up
-    ip addr add "${IP_LOCAL_FOREIGN}/30" dev "$TUN_NAME"
-
-    optimize_kernel "2"
-    apply_rps "$TUN_NAME"
-    sysctl -w "net.ipv4.conf.${TUN_NAME}.rp_filter=0" >/dev/null 2>&1 || true
-
+  else
     iptables -w -t mangle -A POSTROUTING -o "$TUN_NAME" -m length --length 0:256 -j TOS --set-tos Minimize-Delay 2>/dev/null || true
 
     iptables -w -C INPUT ! -i NECO+ -p icmp -j DROP 2>/dev/null || \
@@ -523,20 +748,38 @@ watchdog_loop() {
     shopt -u nullglob
 
     for conf in "${files[@]}"; do
-      local TUN_ID="" TUN_NAME="" LOCATION="" IP_LOCAL_IRAN="" IP_LOCAL_FOREIGN=""
+      local TUN_ID="" TUN_NAME="" TRANSPORT="" LOCATION="" IP_IRAN="" IP_LOCAL_IRAN="" IP_LOCAL_FOREIGN="" MUX_PORT=""
       # shellcheck disable=SC1090
       source "$conf"
+      TRANSPORT="${TRANSPORT:-gre}"
 
-      local target_ip
-      if [[ "$LOCATION" == "1" ]]; then
-        target_ip="$IP_LOCAL_FOREIGN"
+      if [[ "$TRANSPORT" == "tcpmux" ]]; then
+        local svc="neco-mux-${TUN_ID}.service"
+        local need_restart=0
+        if ! systemctl is-active --quiet "$svc" 2>/dev/null; then
+          need_restart=1
+        elif [[ "$LOCATION" == "2" ]]; then
+          local est
+          est=$(ss -tn state established "dst ${IP_IRAN}:${MUX_PORT}" 2>/dev/null | grep -c "$MUX_PORT" || true)
+          (( est == 0 )) && need_restart=1
+        fi
+
+        if [[ "$need_restart" -eq 1 ]]; then
+          echo "[$(date '+%Y-%m-%d %H:%M:%S')] $TUN_NAME (TCP-Mux) unhealthy. Restarting service..." >> "$WATCHDOG_LOG"
+          systemctl restart "$svc" >/dev/null 2>&1
+        fi
       else
-        target_ip="$IP_LOCAL_IRAN"
-      fi
+        local target_ip
+        if [[ "$LOCATION" == "1" ]]; then
+          target_ip="$IP_LOCAL_FOREIGN"
+        else
+          target_ip="$IP_LOCAL_IRAN"
+        fi
 
-      if ! ip link show "$TUN_NAME" >/dev/null 2>&1 || ! ping -I "$TUN_NAME" -c 3 -W 2 "$target_ip" >/dev/null 2>&1; then
-        echo "[$(date '+%Y-%m-%d %H:%M:%S')] $TUN_NAME unresponsive ($target_ip). Rebuilding tunnel..." >> "$WATCHDOG_LOG"
-        apply_tunnel "$conf" >/dev/null 2>&1
+        if ! ip link show "$TUN_NAME" >/dev/null 2>&1 || ! ping -I "$TUN_NAME" -c 3 -W 2 "$target_ip" >/dev/null 2>&1; then
+          echo "[$(date '+%Y-%m-%d %H:%M:%S')] $TUN_NAME unresponsive ($target_ip). Rebuilding tunnel..." >> "$WATCHDOG_LOG"
+          apply_tunnel "$conf" >/dev/null 2>&1
+        fi
       fi
     done
 
@@ -554,8 +797,8 @@ manage_watchdog() {
 
   echo -e "\n${CYAN}--- نگهبان خودکار اتصال (Auto-Heal Watchdog) ---${RESET}"
   echo -e "وضعیت فعلی: $status_txt"
-  echo "این سرویس هر ۶۰ ثانیه پینگ داخلی تانل‌ها را بررسی می‌کند و در صورت فریز شدن یا قطعی،"
-  echo "همان تانل را بدون نیاز به دخالت دستی بازسازی می‌کند."
+  echo "این سرویس هر ۶۰ ثانیه سلامت تمام تانل‌ها (GRE، FOU و TCP-Mux) را بررسی می‌کند"
+  echo "و در صورت فریز شدن یا قطعی، همان تانل را بدون دخالت دستی بازسازی می‌کند."
   echo "-------------------------------------------------------------------"
   echo "1 - فعال‌سازی و دائمی کردن Watchdog"
   echo "2 - غیرفعال‌سازی Watchdog"
@@ -567,7 +810,7 @@ manage_watchdog() {
     1)
       cat <<EOF > "$WATCHDOG_SERVICE"
 [Unit]
-Description=NECO GRE Auto-Heal Watchdog
+Description=NECO Multi-Transport Auto-Heal Watchdog
 After=network-online.target neco-gre.service
 
 [Service]
@@ -639,7 +882,25 @@ select_congestion_control() {
 
 add_tunnel() {
   echo -e "\n${CYAN}--- Add New NECO Tunnel ---${RESET}"
-  echo "Select server location:"
+  echo "Select Transport Protocol:"
+  echo -e "1 - ${GREEN}GRE (Raw Kernel - Protocol 47)${RESET}     -> کم‌ترین تأخیر و مناسب گیم (در صورت باز بودن GRE)"
+  echo -e "2 - ${CYAN}GRE over UDP / FOU (Kernel UDP)${RESET}    -> عبور از بلاک پروتکل ۴۷ بدون افت پینگ"
+  echo -e "3 - ${YELLOW}TCP Mux (smux v2 / Multi-TCP)${RESET}      -> عبور از بلاک کامل UDP و GRE"
+  read -r -p "Enter transport (1-3) [Default: 1]: " TR_CHOICE
+  TR_CHOICE="${TR_CHOICE:-1}"
+
+  local TRANSPORT=""
+  case "$TR_CHOICE" in
+    1) TRANSPORT="gre" ;;
+    2) TRANSPORT="fou" ;;
+    3) TRANSPORT="tcpmux" ;;
+    *)
+      echo -e "${RED}[!] Invalid transport selection.${RESET}"
+      return
+      ;;
+  esac
+
+  echo -e "\nSelect server location:"
   echo "1 - IRAN"
   echo "2 - FOREIGN"
   read -r -p "Enter 1 or 2: " LOCATION
@@ -678,16 +939,48 @@ add_tunnel() {
     return
   fi
 
-  read -r -p "Enter MTU (1280-1472, press Enter for default ${DEFAULT_MTU}): " MTU
-  MTU="${MTU:-$DEFAULT_MTU}"
-  if ! [[ "$MTU" =~ ^[0-9]+$ ]] || (( MTU < 1280 || MTU > 1472 )); then
-    echo -e "${RED}[!] MTU must be between 1280 and 1472.${RESET}"
-    return
+  local MTU="$DEFAULT_MTU" FOU_PORT="" MUX_PORT="" MUX_CON="8" MUX_TOKEN=""
+
+  if [[ "$TRANSPORT" == "fou" ]]; then
+    read -r -p "Enter FOU UDP Port (same on both servers) [Default: 4500]: " FOU_PORT
+    FOU_PORT="${FOU_PORT:-4500}"
+    if ! [[ "$FOU_PORT" =~ ^[0-9]+$ ]] || (( FOU_PORT < 1 || FOU_PORT > 65535 )); then
+      echo -e "${RED}[!] Invalid UDP port.${RESET}"
+      return
+    fi
+    read -r -p "Enter MTU (1280-1464, press Enter for default 1420): " MTU
+    MTU="${MTU:-1420}"
+    if ! [[ "$MTU" =~ ^[0-9]+$ ]] || (( MTU < 1280 || MTU > 1464 )); then
+      echo -e "${RED}[!] MTU for FOU must be between 1280 and 1464.${RESET}"
+      return
+    fi
+  elif [[ "$TRANSPORT" == "gre" ]]; then
+    read -r -p "Enter MTU (1280-1472, press Enter for default ${DEFAULT_MTU}): " MTU
+    MTU="${MTU:-$DEFAULT_MTU}"
+    if ! [[ "$MTU" =~ ^[0-9]+$ ]] || (( MTU < 1280 || MTU > 1472 )); then
+      echo -e "${RED}[!] MTU must be between 1280 and 1472.${RESET}"
+      return
+    fi
+  elif [[ "$TRANSPORT" == "tcpmux" ]]; then
+    local def_mux_port=$((3080 + TUN_ID))
+    read -r -p "Enter TCP Mux Tunnel Port (same on both servers) [Default: ${def_mux_port}]: " MUX_PORT
+    MUX_PORT="${MUX_PORT:-$def_mux_port}"
+    if ! [[ "$MUX_PORT" =~ ^[0-9]+$ ]] || (( MUX_PORT < 1 || MUX_PORT > 65535 )); then
+      echo -e "${RED}[!] Invalid TCP Mux port.${RESET}"
+      return
+    fi
+    read -r -p "Enter Mux Concurrent Connections (mux_con) [Default: 8]: " MUX_CON
+    MUX_CON="${MUX_CON:-8}"
+    if ! [[ "$MUX_CON" =~ ^[0-9]+$ ]] || (( MUX_CON < 1 || MUX_CON > 64 )); then
+      echo -e "${RED}[!] mux_con must be between 1 and 64.${RESET}"
+      return
+    fi
+    MUX_TOKEN="neco_mux_${TUN_ID}"
   fi
 
   local PORTS=""
   if [[ "$LOCATION" == "1" ]]; then
-    echo -e "${YELLOW}Tip: You can enter standard ports (443,8443,2000:3000) or mapped ports (9091>443)${RESET}"
+    echo -e "${YELLOW}Tip: Enter standard ports (443,8443,2000:3000) or mapped ports (9091>443)${RESET}"
     read -r -p "Enter ports to forward: " PORTS
     PORTS="${PORTS// /}"
     PORTS="${PORTS//-/:}"
@@ -704,6 +997,7 @@ add_tunnel() {
   cat <<EOF > "$conf"
 TUN_ID="$TUN_ID"
 TUN_NAME="$TUN_NAME"
+TRANSPORT="$TRANSPORT"
 LOCATION="$LOCATION"
 IP_IRAN="$IP_IRAN"
 IP_FOREIGN="$IP_FOREIGN"
@@ -711,19 +1005,26 @@ IP_LOCAL_IRAN="$IP_LOCAL_IRAN"
 IP_LOCAL_FOREIGN="$IP_LOCAL_FOREIGN"
 PORTS="$PORTS"
 MTU="$MTU"
+FOU_PORT="$FOU_PORT"
+MUX_PORT="$MUX_PORT"
+MUX_CON="$MUX_CON"
+MUX_TOKEN="$MUX_TOKEN"
 EOF
 
   if apply_tunnel "$conf"; then
     setup_systemd
-    echo -e "${GREEN}[+] Tunnel $TUN_NAME created, optimized & saved permanently!${RESET}"
-    if [[ "$LOCATION" == "1" ]]; then
-      echo -e "${YELLOW}    Local: $IP_LOCAL_IRAN  <->  Remote: $IP_LOCAL_FOREIGN | MTU: $MTU | Ports: $PORTS${RESET}"
+    echo -e "${GREEN}[+] Tunnel $TUN_NAME (${TRANSPORT^^}) created, optimized & saved permanently!${RESET}"
+    if [[ "$TRANSPORT" == "tcpmux" ]]; then
+      echo -e "${YELLOW}    Mode: TCP Mux (smux v2, mux_con=${MUX_CON}) | Tunnel Port: ${MUX_PORT} | Ports: ${PORTS:-Client}${RESET}"
+    elif [[ "$LOCATION" == "1" ]]; then
+      echo -e "${YELLOW}    Local: $IP_LOCAL_IRAN <-> Remote: $IP_LOCAL_FOREIGN | MTU: $MTU | Ports: $PORTS${RESET}"
     else
-      echo -e "${YELLOW}    Local: $IP_LOCAL_FOREIGN  <->  Remote: $IP_LOCAL_IRAN | MTU: $MTU${RESET}"
+      echo -e "${YELLOW}    Local: $IP_LOCAL_FOREIGN <-> Remote: $IP_LOCAL_IRAN | MTU: $MTU${RESET}"
     fi
   else
+    remove_tunnel_runtime "$conf"
     rm -f "$conf"
-    echo -e "${RED}[!] Failed to create tunnel $TUN_NAME. Check your local/remote IPs.${RESET}"
+    echo -e "${RED}[!] Failed to create tunnel $TUN_NAME. Check parameters or network connectivity.${RESET}"
   fi
 }
 
@@ -738,40 +1039,69 @@ list_tunnels() {
     return 1
   fi
 
-  printf "%-4s %-9s %-8s %-16s %-13s %-5s %-16s %-15s %-6s\n" "ID" "NAME" "ROLE" "PEER IP" "LOCAL TUN" "MTU" "PORTS" "TRAFFIC(RX/TX)" "STATUS"
-  echo "-------------------------------------------------------------------------------------------------------"
+  printf "%-4s %-8s %-11s %-8s %-16s %-13s %-15s %-15s %-6s\n" "ID" "NAME" "TYPE" "ROLE" "PEER IP" "LOCAL/INFO" "PORTS" "TRAFFIC/CONN" "STATUS"
+  echo "------------------------------------------------------------------------------------------------------------"
 
   for conf in "${files[@]}"; do
-    local TUN_ID="" TUN_NAME="" LOCATION="" IP_IRAN="" IP_FOREIGN="" IP_LOCAL_IRAN="" IP_LOCAL_FOREIGN="" PORTS="" MTU=""
+    local TUN_ID="" TUN_NAME="" TRANSPORT="" LOCATION="" IP_IRAN="" IP_FOREIGN="" IP_LOCAL_IRAN="" IP_LOCAL_FOREIGN="" PORTS="" MTU="" FOU_PORT="" MUX_PORT="" MUX_CON=""
     # shellcheck disable=SC1090
     source "$conf"
+    TRANSPORT="${TRANSPORT:-gre}"
     MTU="${MTU:-$DEFAULT_MTU}"
 
-    local role peer_ip local_tun ports_disp status traffic_disp
+    local type_disp role peer_ip local_disp ports_disp status traffic_disp
+    if [[ "$TRANSPORT" == "fou" ]]; then
+      type_disp="FOU:${FOU_PORT}"
+    elif [[ "$TRANSPORT" == "tcpmux" ]]; then
+      type_disp="MUX:${MUX_PORT}"
+    else
+      type_disp="GRE"
+    fi
+
     if [[ "$LOCATION" == "1" ]]; then
       role="IRAN"
       peer_ip="$IP_FOREIGN"
-      local_tun="$IP_LOCAL_IRAN"
       ports_disp="$PORTS"
+      if [[ "$TRANSPORT" == "tcpmux" ]]; then
+        local_disp="pool:${MUX_CON:-8}"
+      else
+        local_disp="$IP_LOCAL_IRAN"
+      fi
     else
       role="FOREIGN"
       peer_ip="$IP_IRAN"
-      local_tun="$IP_LOCAL_FOREIGN"
       ports_disp="-"
+      if [[ "$TRANSPORT" == "tcpmux" ]]; then
+        local_disp="pool:${MUX_CON:-8}"
+      else
+        local_disp="$IP_LOCAL_FOREIGN"
+      fi
     fi
 
-    if ip link show "$TUN_NAME" >/dev/null 2>&1; then
-      status="${GREEN}UP${RESET}"
-      local rx_b tx_b
-      rx_b=$(cat "/sys/class/net/${TUN_NAME}/statistics/rx_bytes" 2>/dev/null || echo 0)
-      tx_b=$(cat "/sys/class/net/${TUN_NAME}/statistics/tx_bytes" 2>/dev/null || echo 0)
-      traffic_disp="$(human_bytes "$rx_b")/$(human_bytes "$tx_b")"
+    if [[ "$TRANSPORT" == "tcpmux" ]]; then
+      if systemctl is-active --quiet "neco-mux-${TUN_ID}.service" 2>/dev/null; then
+        status="${GREEN}UP${RESET}"
+        local est_cnt
+        est_cnt=$(ss -tn state established "( sport = :${MUX_PORT} or dport = :${MUX_PORT} )" 2>/dev/null | grep -c "$MUX_PORT" || true)
+        traffic_disp="${est_cnt} mux links"
+      else
+        status="${RED}DOWN${RESET}"
+        traffic_disp="-"
+      fi
     else
-      status="${RED}DOWN${RESET}"
-      traffic_disp="-"
+      if ip link show "$TUN_NAME" >/dev/null 2>&1; then
+        status="${GREEN}UP${RESET}"
+        local rx_b tx_b
+        rx_b=$(cat "/sys/class/net/${TUN_NAME}/statistics/rx_bytes" 2>/dev/null || echo 0)
+        tx_b=$(cat "/sys/class/net/${TUN_NAME}/statistics/tx_bytes" 2>/dev/null || echo 0)
+        traffic_disp="$(human_bytes "$rx_b")/$(human_bytes "$tx_b")"
+      else
+        status="${RED}DOWN${RESET}"
+        traffic_disp="-"
+      fi
     fi
 
-    printf "%-4s %-9s %-8s %-16s %-13s %-5s %-16s %-15s %b\n" "$TUN_ID" "$TUN_NAME" "$role" "$peer_ip" "$local_tun" "$MTU" "$ports_disp" "$traffic_disp" "$status"
+    printf "%-4s %-8s %-11s %-8s %-16s %-13s %-15s %-15s %b\n" "$TUN_ID" "$TUN_NAME" "$type_disp" "$role" "$peer_ip" "$local_disp" "$ports_disp" "$traffic_disp" "$status"
   done
   return 0
 }
@@ -828,10 +1158,16 @@ edit_mtu() {
     return
   fi
 
-  local TUN_NAME="" MTU=""
+  local TUN_NAME="" MTU="" TRANSPORT=""
   # shellcheck disable=SC1090
   source "$conf"
+  TRANSPORT="${TRANSPORT:-gre}"
   MTU="${MTU:-$DEFAULT_MTU}"
+
+  if [[ "$TRANSPORT" == "tcpmux" ]]; then
+    echo -e "${YELLOW}[!] $TUN_NAME uses TCP Mux (user-space smux v2 with framesize 32768) and does not use a kernel MTU.${RESET}"
+    return
+  fi
 
   echo -e "Current MTU for ${CYAN}$TUN_NAME${RESET}: ${YELLOW}$MTU${RESET}"
   read -r -p "Enter NEW MTU (1280-1472, e.g. 1380 or 1400 or 1440): " NEW_MTU
@@ -923,7 +1259,7 @@ delete_tunnel() {
 
   remove_tunnel_runtime "$conf"
   rm -f "$conf"
-  echo -e "${GREEN}[+] Tunnel NECO-${TUN_ID} and its iptables rules were removed permanently.${RESET}"
+  echo -e "${GREEN}[+] Tunnel NECO-${TUN_ID} and all associated services/rules were removed permanently.${RESET}"
 }
 
 test_tunnel() {
@@ -937,9 +1273,26 @@ test_tunnel() {
     return
   fi
 
-  local LOCATION="" IP_LOCAL_IRAN="" IP_LOCAL_FOREIGN="" TUN_NAME=""
+  local TRANSPORT="" LOCATION="" IP_IRAN="" IP_LOCAL_IRAN="" IP_LOCAL_FOREIGN="" TUN_NAME="" MUX_PORT=""
   # shellcheck disable=SC1090
   source "$conf"
+  TRANSPORT="${TRANSPORT:-gre}"
+
+  if [[ "$TRANSPORT" == "tcpmux" ]]; then
+    local svc="neco-mux-${TUN_ID}.service"
+    if ! systemctl is-active --quiet "$svc" 2>/dev/null; then
+      echo -e "${RED}[!] Service $svc is NOT running.${RESET}"
+      return
+    fi
+    local est_cnt
+    est_cnt=$(ss -tn state established "( sport = :${MUX_PORT} or dport = :${MUX_PORT} )" 2>/dev/null | grep -c "$MUX_PORT" || true)
+    if (( est_cnt > 0 )); then
+      echo -e "${GREEN}[+] TCP Mux tunnel $TUN_NAME is ACTIVE with ${est_cnt} established mux connections on port ${MUX_PORT}!${RESET}"
+    else
+      echo -e "${YELLOW}[!] Service $svc is running, but 0 active mux connections detected on port ${MUX_PORT}. Ensure peer server is configured.${RESET}"
+    fi
+    return
+  fi
 
   local target_ip
   if [[ "$LOCATION" == "1" ]]; then
@@ -948,11 +1301,11 @@ test_tunnel() {
     target_ip="$IP_LOCAL_IRAN"
   fi
 
-  echo -e "${YELLOW}[*] Pinging peer internal IP ($target_ip) via $TUN_NAME...${RESET}"
+  echo -e "${YELLOW}[*] Pinging peer internal IP ($target_ip) via $TUN_NAME (${TRANSPORT^^})...${RESET}"
   if ping -I "$TUN_NAME" -c 3 -W 2 "$target_ip"; then
     echo -e "${GREEN}[+] Tunnel $TUN_NAME is reachable!${RESET}"
   else
-    echo -e "${RED}[!] Ping failed. Check that NECO-${TUN_ID} is also set up on the peer server and GRE is not blocked.${RESET}"
+    echo -e "${RED}[!] Ping failed. Check that NECO-${TUN_ID} is set up on the peer server with the same transport/port.${RESET}"
   fi
 }
 
@@ -971,24 +1324,33 @@ check_status() {
   echo -e "Auto-Heal Watchdog: ${GREEN}${wd_status}${RESET}"
   echo -e "TCP Buffers:        ${YELLOW}Default OS ($(sysctl -n net.ipv4.tcp_wmem 2>/dev/null))${RESET}"
   echo ""
-  echo -e "${CYAN}Active NECO Interfaces (MTU & Multi-Core RPS):${RESET}"
+  echo -e "${CYAN}Active NECO Tunnels (Kernel & TCP-Mux):${RESET}"
   shopt -s nullglob
   local found=0
   for conf in "$CONFIG_DIR"/tun_*.conf; do
-    local TUN_NAME=""
+    local TUN_ID="" TUN_NAME="" TRANSPORT="" FOU_PORT="" MUX_PORT="" MUX_CON=""
     # shellcheck disable=SC1090
     source "$conf"
-    if ip link show "$TUN_NAME" >/dev/null 2>&1; then
+    TRANSPORT="${TRANSPORT:-gre}"
+
+    if [[ "$TRANSPORT" == "tcpmux" ]]; then
+      if systemctl is-active --quiet "neco-mux-${TUN_ID}.service" 2>/dev/null; then
+        found=1
+        echo -e "  ${YELLOW}${TUN_NAME}${RESET} [TCP-MUX] -> Port: ${GREEN}${MUX_PORT}${RESET} | Pool: ${GREEN}${MUX_CON:-8}${RESET} | smux v2 (nodelay=true)"
+      fi
+    elif ip link show "$TUN_NAME" >/dev/null 2>&1; then
       found=1
-      local cur_mtu rps_val
+      local cur_mtu rps_val label
       cur_mtu=$(ip -o link show "$TUN_NAME" | awk '{for(i=1;i<=NF;i++) if($i=="mtu") print $(i+1)}')
       rps_val=$(cat "/sys/class/net/${TUN_NAME}/queues/rx-0/rps_cpus" 2>/dev/null || echo "N/A")
-      echo -e "  ${YELLOW}${TUN_NAME}${RESET} -> MTU: ${GREEN}${cur_mtu}${RESET} | RPS CPU Mask: ${GREEN}${rps_val}${RESET}"
+      label="GRE"
+      [[ "$TRANSPORT" == "fou" ]] && label="FOU-UDP:${FOU_PORT}"
+      echo -e "  ${YELLOW}${TUN_NAME}${RESET} [${label}] -> MTU: ${GREEN}${cur_mtu}${RESET} | RPS CPU Mask: ${GREEN}${rps_val}${RESET}"
     fi
   done
   shopt -u nullglob
   if [[ "$found" -eq 0 ]]; then
-    echo -e "  ${YELLOW}No active NECO interfaces found.${RESET}"
+    echo -e "  ${YELLOW}No active NECO tunnels found.${RESET}"
   fi
 }
 
@@ -1011,7 +1373,7 @@ while true; do
   echo "========================================="
   echo -e "${RESET}"
   echo -e "0  - ${GREEN}Connection, MTU & Speed Test (تست اتصال و سرعت ترکیبی)${RESET}"
-  echo "1  - Add New Tunnel (Supports Port Map 9091>443)"
+  echo "1  - Add New Tunnel (GRE / GRE-over-UDP FOU / TCP-Mux)"
   echo "2  - List Tunnels, Traffic & Status"
   echo "3  - Edit Tunnel Ports (IRAN)"
   echo "4  - Edit Tunnel MTU (Auto-MSS)"
