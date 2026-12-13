@@ -28,7 +28,7 @@ mkdir -p "$CONFIG_DIR"
 
 cleanup_legacy_artifacts() {
   shopt -s nullglob
-  for svc_file in /etc/systemd/system/neco-tcp-*.service /etc/systemd/system/neco-mux-*.service; do
+  for svc_file in /etc/systemd/system/neco-tcp-*.service /etc/systemd/system/neco-mux-*.service /etc/systemd/system/neco-haproxy-*.service; do
     local sname
     sname=$(basename "$svc_file")
     systemctl stop "$sname" 2>/dev/null || true
@@ -36,7 +36,7 @@ cleanup_legacy_artifacts() {
     rm -f "$svc_file"
   done
   shopt -u nullglob
-  rm -f /usr/local/bin/neco-tcp /usr/local/bin/neco-backhaul "$CONFIG_DIR"/tcp_*.toml "$CONFIG_DIR"/mux_*.toml
+  rm -f /usr/local/bin/neco-tcp /usr/local/bin/neco-backhaul "$CONFIG_DIR"/tcp_*.toml "$CONFIG_DIR"/mux_*.toml "$CONFIG_DIR"/haproxy_*.cfg
   systemctl daemon-reload 2>/dev/null || true
 }
 
@@ -113,6 +113,38 @@ get_tunnel_ifaces() {
   fi
 }
 
+get_lane_dev() {
+  local tid="$1"
+  local lane="$2"
+  if (( lane == 1 )); then
+    echo "NECO-${tid}"
+  else
+    echo "NECO-${tid}-L${lane}"
+  fi
+}
+
+get_lane_foreign_ip() {
+  local tid="$1"
+  local lane="$2"
+  if (( lane == 1 )); then
+    echo "10.10.${tid}.1"
+  else
+    local offset=$(((lane - 2) * 4))
+    echo "10.11.${tid}.$((offset + 1))"
+  fi
+}
+
+get_lane_iran_ip() {
+  local tid="$1"
+  local lane="$2"
+  if (( lane == 1 )); then
+    echo "10.10.${tid}.2"
+  else
+    local offset=$(((lane - 2) * 4))
+    echo "10.11.${tid}.$((offset + 2))"
+  fi
+}
+
 get_tunnel_target_ip() {
   local tid="$1"
   local lanes="${2:-1}"
@@ -130,28 +162,6 @@ get_tunnel_snat_ip() {
     echo "10.12.${tid}.2"
   else
     echo "10.10.${tid}.2"
-  fi
-}
-
-ensure_haproxy() {
-  if command -v haproxy >/dev/null 2>&1; then
-    return 0
-  fi
-
-  echo -e "${YELLOW}[*] Installing HAProxy for zero-copy Proxy-Protocol relay...${RESET}"
-  if command -v apt-get >/dev/null 2>&1; then
-    apt-get update -qq && apt-get install -y -qq haproxy >/dev/null 2>&1
-  elif command -v yum >/dev/null 2>&1; then
-    yum install -y -q haproxy >/dev/null 2>&1
-  fi
-
-  if command -v haproxy >/dev/null 2>&1; then
-    systemctl disable --now haproxy >/dev/null 2>&1 || true
-    echo -e "${GREEN}[+] HAProxy installed successfully.${RESET}"
-    return 0
-  else
-    echo -e "${RED}[!] Failed to install HAProxy. Install manually: apt install -y haproxy${RESET}"
-    return 1
   fi
 }
 
@@ -183,7 +193,6 @@ optimize_nic_offload() {
     apply_rps_xps "$wan_dev"
     tc qdisc replace dev "$wan_dev" root "$target_qdisc" 2>/dev/null || true
 
-    # Spread NIC hardware IRQ interrupts across all CPU cores
     awk -v dev="$wan_dev" '$0 ~ dev {gsub(":", "", $1); print $1}' /proc/interrupts 2>/dev/null | while read -r irq; do
       if [[ -w "/proc/irq/${irq}/smp_affinity" ]]; then
         echo "$mask" > "/proc/irq/${irq}/smp_affinity" 2>/dev/null || true
@@ -194,14 +203,12 @@ optimize_nic_offload() {
       ethtool -K "$wan_dev" gro on gso on 2>/dev/null || true
       ethtool -K "$wan_dev" lro off 2>/dev/null || true
 
-      # Maximize NIC hardware RX/TX Ring Buffers
       local max_rx max_tx
       max_rx=$(ethtool -g "$wan_dev" 2>/dev/null | awk '/Pre-set maximums:/{f=1;next} /Current hardware settings:/{f=0} f && /^RX:/{print $2; exit}')
       max_tx=$(ethtool -g "$wan_dev" 2>/dev/null | awk '/Pre-set maximums:/{f=1;next} /Current hardware settings:/{f=0} f && /^TX:/{print $2; exit}')
       [[ "$max_rx" =~ ^[0-9]+$ ]] && (( max_rx > 0 )) && ethtool -G "$wan_dev" rx "$max_rx" 2>/dev/null || true
       [[ "$max_tx" =~ ^[0-9]+$ ]] && (( max_tx > 0 )) && ethtool -G "$wan_dev" tx "$max_tx" 2>/dev/null || true
 
-      # Low-latency interrupt coalescing
       ethtool -C "$wan_dev" adaptive-rx off rx-usecs 10 tx-usecs 10 2>/dev/null || \
         ethtool -C "$wan_dev" rx-usecs 10 2>/dev/null || true
     fi
@@ -346,6 +353,7 @@ optimize_kernel() {
 net.ipv4.ip_forward = $ip_fwd_val
 net.ipv4.conf.all.rp_filter = 0
 net.ipv4.conf.default.rp_filter = 0
+net.ipv4.conf.lo.rp_filter = 0
 net.ipv4.fib_multipath_hash_policy = 1
 net.core.default_qdisc = $qdisc
 net.ipv4.tcp_congestion_control = $cc
@@ -372,6 +380,7 @@ net.netfilter.nf_conntrack_udp_timeout_stream = 60
 EOF
 
   sysctl -p "$SYSCTL_PATH" >/dev/null 2>&1 || true
+  sysctl -w net.ipv4.conf.all.rp_filter=0 net.ipv4.conf.default.rp_filter=0 net.ipv4.conf.lo.rp_filter=0 >/dev/null 2>&1 || true
 
   iptables -w -t raw -C PREROUTING -p gre -j NOTRACK 2>/dev/null || \
     iptables -w -t raw -I PREROUTING 1 -p gre -j NOTRACK
@@ -571,127 +580,75 @@ pre_tunnel_test() {
 
 clear_nat_tag() {
   local tag="$1"
-  local safe_tag="${tag//[^a-zA-Z0-9_-]/_}"
-  local svc_name="neco-haproxy-${safe_tag}.service"
-
-  if systemctl list-unit-files 2>/dev/null | grep -q "$svc_name"; then
-    systemctl stop "$svc_name" 2>/dev/null || true
-    systemctl disable "$svc_name" 2>/dev/null || true
-    rm -f "/etc/systemd/system/${svc_name}"
-    systemctl daemon-reload 2>/dev/null || true
-  fi
-  rm -f "$CONFIG_DIR/haproxy_${safe_tag}.cfg"
-
   iptables-save -t nat 2>/dev/null | grep -E "^-A PREROUTING .*--comment \"?${tag}\"?([[:space:]]|$)" | sed 's/^-A /-D /' | while read -r rule; do
     # shellcheck disable=SC2086
     eval "iptables -w -t nat $rule" 2>/dev/null || true
   done
 }
 
-setup_proxy_proto_relay() {
-  local comment_tag="$1"
-  local target_ip="$2"
+clear_ecmp_chain() {
+  local tid="$1"
+  local chain="NECO-ECMP-${tid}"
+  iptables-save -t mangle 2>/dev/null | grep -E "^-A PREROUTING .*-j ${chain}([[:space:]]|$)" | sed 's/^-A /-D /' | while read -r rule; do
+    # shellcheck disable=SC2086
+    eval "iptables -w -t mangle $rule" 2>/dev/null || true
+  done
+  iptables -w -t mangle -F "$chain" 2>/dev/null || true
+  iptables -w -t mangle -X "$chain" 2>/dev/null || true
+}
+
+setup_iran_ecmp_pinning() {
+  local tid="$1"
+  local lanes="$2"
   local ports_str="$3"
 
-  ensure_haproxy || return 1
+  clear_ecmp_chain "$tid"
+  (( lanes <= 1 )) && return 0
 
-  local safe_tag="${comment_tag//[^a-zA-Z0-9_-]/_}"
-  local cfg_path="$CONFIG_DIR/haproxy_${safe_tag}.cfg"
-  local svc_name="neco-haproxy-${safe_tag}.service"
-  local svc_path="/etc/systemd/system/${svc_name}"
-  local threads
-  threads=$(nproc 2>/dev/null || echo 1)
+  local chain="NECO-ECMP-${tid}"
+  local base_mark=$((10000 + tid * 10))
 
-  cat <<EOF > "$cfg_path"
-global
-    maxconn 65535
-    nbthread ${threads}
-    tune.bufsize 32768
+  iptables -w -t mangle -C PREROUTING ! -i NECO+ -m connmark ! --mark 0 -j CONNMARK --restore-mark 2>/dev/null || \
+    iptables -w -t mangle -I PREROUTING 1 ! -i NECO+ -m connmark ! --mark 0 -j CONNMARK --restore-mark
 
-defaults
-    mode tcp
-    option splice-auto
-    option tcp-smart-accept
-    option tcp-smart-connect
-    option dontlognull
-    timeout connect 5s
-    timeout client 60s
-    timeout server 60s
-EOF
+  iptables -w -t mangle -N "$chain"
 
-  local idx=0
+  local l
+  for (( l=1; l<lanes; l++ )); do
+    local rem=$((lanes - l + 1))
+    local mark=$((base_mark + l))
+    iptables -w -t mangle -A "$chain" -m connmark --mark 0 -m statistic --mode nth --every "$rem" --packet 0 -j CONNMARK --set-mark "$mark"
+  done
+  iptables -w -t mangle -A "$chain" -m connmark --mark 0 -j CONNMARK --set-mark "$((base_mark + lanes))"
+  iptables -w -t mangle -A "$chain" -j CONNMARK --restore-mark
+
+  local plain_ports=()
   IFS=',' read -ra items <<< "$ports_str"
   for item in "${items[@]}"; do
     [[ -z "$item" ]] && continue
-    ((idx++))
     if [[ "$item" == *">"* ]]; then
       local in_p="${item%%>*}"
-      local out_p="${item##*>}"
-      cat <<EOF >> "$cfg_path"
-
-listen neco_${safe_tag}_${idx}
-    bind 0.0.0.0:${in_p}
-    server foreign ${target_ip}:${out_p} send-proxy
-EOF
-    elif [[ "$item" == *":"* ]]; then
-      local range_p="${item/:/-}"
-      cat <<EOF >> "$cfg_path"
-
-listen neco_${safe_tag}_${idx}
-    bind 0.0.0.0:${range_p}
-    server foreign ${target_ip} send-proxy
-EOF
+      iptables -w -t mangle -A PREROUTING ! -i NECO+ -p tcp --dport "$in_p" -m conntrack --ctstate NEW -j "$chain"
+      iptables -w -t mangle -A PREROUTING ! -i NECO+ -p udp --dport "$in_p" -m conntrack --ctstate NEW -j "$chain"
     else
-      cat <<EOF >> "$cfg_path"
-
-listen neco_${safe_tag}_${idx}
-    bind 0.0.0.0:${item}
-    server foreign ${target_ip}:${item} send-proxy
-EOF
+      plain_ports+=("$item")
     fi
   done
 
-  if ! haproxy -c -f "$cfg_path" >/dev/null 2>&1; then
-    echo -e "${RED}[!] Invalid HAProxy configuration generated for $comment_tag.${RESET}"
-    return 1
+  if [[ ${#plain_ports[@]} -gt 0 ]]; then
+    local joined
+    joined=$(IFS=','; echo "${plain_ports[*]}")
+    iptables -w -t mangle -A PREROUTING ! -i NECO+ -p tcp -m multiport --dports "$joined" -m conntrack --ctstate NEW -j "$chain"
+    iptables -w -t mangle -A PREROUTING ! -i NECO+ -p udp -m multiport --dports "$joined" -m conntrack --ctstate NEW -j "$chain"
   fi
-
-  cat <<EOF > "$svc_path"
-[Unit]
-Description=NECO Proxy-Protocol Relay (${comment_tag})
-After=network-online.target neco-gre.service
-Wants=network-online.target
-
-[Service]
-Type=simple
-ExecStart=/usr/sbin/haproxy -Ws -f $cfg_path
-ExecReload=/bin/kill -USR2 \$MAINPID
-Restart=always
-RestartSec=2
-LimitNOFILE=1048576
-
-[Install]
-WantedBy=multi-user.target
-EOF
-
-  systemctl daemon-reload
-  systemctl enable "$svc_name" >/dev/null 2>&1
-  systemctl restart "$svc_name"
-  sleep 1
-  systemctl is-active --quiet "$svc_name"
 }
 
 apply_port_rules() {
   local comment_tag="$1"
   local target_ip="$2"
   local ports_str="$3"
-  local mode="${4:-0}"
-  local proto_filter="${5:-all}"
+  local proto_filter="${4:-all}"
   local plain_ports=()
-
-  if [[ "$mode" == "2" && "$proto_filter" != "udp" ]]; then
-    setup_proxy_proto_relay "$comment_tag" "$target_ip" "$ports_str" || return 1
-  fi
 
   IFS=',' read -ra items <<< "$ports_str"
   for item in "${items[@]}"; do
@@ -699,7 +656,7 @@ apply_port_rules() {
     if [[ "$item" == *">"* ]]; then
       local in_p="${item%%>*}"
       local out_p="${item##*>}"
-      if [[ "$mode" != "2" && "$proto_filter" != "udp" ]]; then
+      if [[ "$proto_filter" != "udp" ]]; then
         iptables -w -t nat -I PREROUTING 1 -p tcp --dport "$in_p" -m comment --comment "$comment_tag" -j DNAT --to-destination "${target_ip}:${out_p}"
       fi
       if [[ "$proto_filter" != "tcp" ]]; then
@@ -713,7 +670,7 @@ apply_port_rules() {
   if [[ ${#plain_ports[@]} -gt 0 ]]; then
     local joined
     joined=$(IFS=','; echo "${plain_ports[*]}")
-    if [[ "$mode" != "2" && "$proto_filter" != "udp" ]]; then
+    if [[ "$proto_filter" != "udp" ]]; then
       iptables -w -t nat -I PREROUTING 1 -p tcp -m multiport --dports "$joined" -m comment --comment "$comment_tag" -j DNAT --to-destination "$target_ip"
     fi
     if [[ "$proto_filter" != "tcp" ]]; then
@@ -725,21 +682,25 @@ apply_port_rules() {
 
 remove_tunnel_runtime() {
   local conf="$1"
-  local TUN_ID="" TUN_NAME="" LOCATION="" IP_IRAN="" IP_FOREIGN="" IP_LOCAL_IRAN="" IP_LOCAL_FOREIGN="" PORTS="" MTU="" ECMP_LANES=""
+  local TUN_ID="" TUN_NAME="" LOCATION="" IP_IRAN="" IP_FOREIGN="" IP_LOCAL_IRAN="" IP_LOCAL_FOREIGN="" PORTS="" MTU=""
   # shellcheck disable=SC1090
   source "$conf"
   MTU="${MTU:-$DEFAULT_MTU}"
-  ECMP_LANES="${ECMP_LANES:-1}"
   local mss=$((MTU - 80))
-  local rt_table=$((1000 + TUN_ID))
+  local legacy_rt=$((1000 + TUN_ID))
+  local base_mark=$((10000 + TUN_ID * 10))
 
   if [[ "$LOCATION" == "1" ]]; then
     clear_nat_tag "$TUN_NAME"
     clear_nat_tag "${TUN_NAME}-FO"
+    clear_ecmp_chain "$TUN_ID"
   fi
 
-  local dev
-  for dev in $(get_tunnel_ifaces "$TUN_ID" 4); do
+  local l dev
+  for l in 1 2 3 4; do
+    dev=$(get_lane_dev "$TUN_ID" "$l")
+    local lane_mark=$((base_mark + l))
+
     if [[ "$LOCATION" == "1" ]]; then
       while iptables -w -t nat -D POSTROUTING -o "$dev" -j SNAT --to-source "$IP_LOCAL_IRAN" 2>/dev/null; do :; done
       while iptables -w -t nat -D POSTROUTING -o "$dev" -j SNAT --to-source "10.12.${TUN_ID}.2" 2>/dev/null; do :; done
@@ -761,7 +722,11 @@ remove_tunnel_runtime() {
       while iptables -w -t mangle -D POSTROUTING -o "$dev" -m length --length 0:256 -j TOS --set-tos Minimize-Delay 2>/dev/null; do :; done
     fi
 
-    while iptables -w -t mangle -D PREROUTING -i "$dev" -j CONNMARK --set-mark "$rt_table" 2>/dev/null; do :; done
+    while iptables -w -t mangle -D PREROUTING -i "$dev" -j CONNMARK --set-mark "$legacy_rt" 2>/dev/null; do :; done
+    while iptables -w -t mangle -D PREROUTING -i "$dev" -j CONNMARK --set-mark "$lane_mark" 2>/dev/null; do :; done
+    while iptables -w -t mangle -D OUTPUT -m connmark --mark "$lane_mark" -j CONNMARK --restore-mark 2>/dev/null; do :; done
+    while ip rule del fwmark "$lane_mark" table "$lane_mark" 2>/dev/null; do :; done
+    ip route flush table "$lane_mark" 2>/dev/null || true
 
     tc qdisc del dev "$dev" root 2>/dev/null || true
     ip link set "$dev" down 2>/dev/null || true
@@ -769,9 +734,9 @@ remove_tunnel_runtime() {
     ip tunnel del "$dev" 2>/dev/null || true
   done
 
-  while iptables -w -t mangle -D OUTPUT -m connmark --mark "$rt_table" -j CONNMARK --restore-mark 2>/dev/null; do :; done
-  while ip rule del fwmark "$rt_table" table "$rt_table" 2>/dev/null; do :; done
-  ip route flush table "$rt_table" 2>/dev/null || true
+  while iptables -w -t mangle -D OUTPUT -m connmark --mark "$legacy_rt" -j CONNMARK --restore-mark 2>/dev/null; do :; done
+  while ip rule del fwmark "$legacy_rt" table "$legacy_rt" 2>/dev/null; do :; done
+  ip route flush table "$legacy_rt" 2>/dev/null || true
 
   ip route del "10.12.${TUN_ID}.1/32" 2>/dev/null || true
   ip route del "10.12.${TUN_ID}.2/32" 2>/dev/null || true
@@ -786,67 +751,61 @@ apply_tunnel() {
   source "$conf"
   MTU="${MTU:-$DEFAULT_MTU}"
   REAL_IP="${REAL_IP:-0}"
+  [[ "$REAL_IP" == "2" ]] && REAL_IP="1"
   ECMP_LANES="${ECMP_LANES:-1}"
   local mss=$((MTU - 80))
-  local rt_table=$((1000 + TUN_ID))
+  local base_mark=$((10000 + TUN_ID * 10))
 
   remove_tunnel_runtime "$conf"
 
-  local local_ip remote_ip tun_local_ip
+  local local_ip remote_ip
   if [[ "$LOCATION" == "1" ]]; then
     local_ip="$IP_IRAN"
     remote_ip="$IP_FOREIGN"
-    tun_local_ip="$IP_LOCAL_IRAN"
   else
     local_ip="$IP_FOREIGN"
     remote_ip="$IP_IRAN"
-    tun_local_ip="$IP_LOCAL_FOREIGN"
   fi
 
   modprobe ip_gre 2>/dev/null || true
   iptables -w -C INPUT -p gre -j ACCEPT 2>/dev/null || iptables -w -I INPUT -p gre -j ACCEPT
 
-  create_gre_iface "$TUN_NAME" "$local_ip" "$remote_ip" "$TUN_ID" "$MTU" || return 1
-  ip addr add "${tun_local_ip}/30" dev "$TUN_NAME"
-
   local nexthop_args=()
-  if [[ "$LOCATION" == "1" ]]; then
-    nexthop_args+=(nexthop via "$IP_LOCAL_FOREIGN" dev "$TUN_NAME" weight 1)
-  else
-    nexthop_args+=(nexthop via "$IP_LOCAL_IRAN" dev "$TUN_NAME" weight 1)
-  fi
+  local l
+  for (( l=1; l<=ECMP_LANES; l++ )); do
+    local lane_dev lane_key lane_f lane_i
+    lane_dev=$(get_lane_dev "$TUN_ID" "$l")
+    if (( l == 1 )); then
+      lane_key="$TUN_ID"
+    else
+      lane_key=$((TUN_ID * 100 + l))
+    fi
+    lane_f=$(get_lane_foreign_ip "$TUN_ID" "$l")
+    lane_i=$(get_lane_iran_ip "$TUN_ID" "$l")
+
+    create_gre_iface "$lane_dev" "$local_ip" "$remote_ip" "$lane_key" "$MTU" || return 1
+    if [[ "$LOCATION" == "1" ]]; then
+      ip addr add "${lane_i}/30" dev "$lane_dev"
+      nexthop_args+=(nexthop via "$lane_f" dev "$lane_dev" weight 1)
+    else
+      ip addr add "${lane_f}/30" dev "$lane_dev"
+      nexthop_args+=(nexthop via "$lane_i" dev "$lane_dev" weight 1)
+    fi
+  done
 
   if (( ECMP_LANES > 1 )); then
-    local l
-    for (( l=2; l<=ECMP_LANES; l++ )); do
-      local lane_dev="NECO-${TUN_ID}-L${l}"
-      local lane_key=$((TUN_ID * 100 + l))
-      local offset=$(((l - 2) * 4))
-      local lane_f="10.11.${TUN_ID}.$((offset + 1))"
-      local lane_i="10.11.${TUN_ID}.$((offset + 2))"
-
-      create_gre_iface "$lane_dev" "$local_ip" "$remote_ip" "$lane_key" "$MTU" || return 1
-      if [[ "$LOCATION" == "1" ]]; then
-        ip addr add "${lane_i}/30" dev "$lane_dev"
-        nexthop_args+=(nexthop via "$lane_f" dev "$lane_dev" weight 1)
-      else
-        ip addr add "${lane_f}/30" dev "$lane_dev"
-        nexthop_args+=(nexthop via "$lane_i" dev "$lane_dev" weight 1)
-      fi
-    done
-
     if [[ "$LOCATION" == "1" ]]; then
       ip addr replace "10.12.${TUN_ID}.2/32" dev lo
-      ip route replace "10.12.${TUN_ID}.1/32" "${nexthop_args[@]}"
+      ip route replace "10.12.${TUN_ID}.1/32" src "10.12.${TUN_ID}.2" "${nexthop_args[@]}"
     else
       ip addr replace "10.12.${TUN_ID}.1/32" dev lo
-      ip route replace "10.12.${TUN_ID}.2/32" "${nexthop_args[@]}"
+      ip route replace "10.12.${TUN_ID}.2/32" src "10.12.${TUN_ID}.1" "${nexthop_args[@]}"
     fi
   fi
 
   optimize_kernel "$LOCATION"
 
-  local target_ip snat_ip dev
+  local target_ip snat_ip
   target_ip=$(get_tunnel_target_ip "$TUN_ID" "$ECMP_LANES")
   snat_ip=$(get_tunnel_snat_ip "$TUN_ID" "$ECMP_LANES")
 
@@ -854,7 +813,12 @@ apply_tunnel() {
     iptables -w -C FORWARD -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT 2>/dev/null || \
       iptables -w -I FORWARD 1 -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
 
-    for dev in $(get_tunnel_ifaces "$TUN_ID" "$ECMP_LANES"); do
+    for (( l=1; l<=ECMP_LANES; l++ )); do
+      local dev lane_f lane_mark
+      dev=$(get_lane_dev "$TUN_ID" "$l")
+      lane_f=$(get_lane_foreign_ip "$TUN_ID" "$l")
+      lane_mark=$((base_mark + l))
+
       iptables -w -C FORWARD -i "$dev" -j ACCEPT 2>/dev/null || iptables -w -A FORWARD -i "$dev" -j ACCEPT
       iptables -w -C FORWARD -o "$dev" -j ACCEPT 2>/dev/null || iptables -w -A FORWARD -o "$dev" -j ACCEPT
 
@@ -866,30 +830,35 @@ apply_tunnel() {
       iptables -w -t mangle -A FORWARD -i "$dev" -m length --length 0:256 -j TOS --set-tos Minimize-Delay 2>/dev/null || true
       iptables -w -t mangle -A FORWARD -o "$dev" -m length --length 0:256 -j TOS --set-tos Minimize-Delay 2>/dev/null || true
 
+      if (( ECMP_LANES > 1 )); then
+        ip route replace default via "$lane_f" dev "$dev" table "$lane_mark"
+        ip rule add fwmark "$lane_mark" table "$lane_mark"
+      fi
+
       if [[ "$REAL_IP" != "1" ]]; then
         iptables -w -t nat -C POSTROUTING -o "$dev" -j SNAT --to-source "$snat_ip" 2>/dev/null || \
           iptables -w -t nat -A POSTROUTING -o "$dev" -j SNAT --to-source "$snat_ip"
       fi
     done
 
-    apply_port_rules "$TUN_NAME" "$target_ip" "$PORTS" "$REAL_IP" "all" || return 1
+    setup_iran_ecmp_pinning "$TUN_ID" "$ECMP_LANES" "$PORTS"
+    apply_port_rules "$TUN_NAME" "$target_ip" "$PORTS" "all" || return 1
   else
-    for dev in $(get_tunnel_ifaces "$TUN_ID" "$ECMP_LANES"); do
+    for (( l=1; l<=ECMP_LANES; l++ )); do
+      local dev lane_i lane_mark
+      dev=$(get_lane_dev "$TUN_ID" "$l")
+      lane_i=$(get_lane_iran_ip "$TUN_ID" "$l")
+      lane_mark=$((base_mark + l))
+
       iptables -w -t mangle -A POSTROUTING -o "$dev" -m length --length 0:256 -j TOS --set-tos Minimize-Delay 2>/dev/null || true
+
       if [[ "$REAL_IP" == "1" ]]; then
-        iptables -w -t mangle -A PREROUTING -i "$dev" -j CONNMARK --set-mark "$rt_table"
+        iptables -w -t mangle -A PREROUTING -i "$dev" -j CONNMARK --set-mark "$lane_mark"
+        iptables -w -t mangle -A OUTPUT -m connmark --mark "$lane_mark" -j CONNMARK --restore-mark
+        ip route replace default via "$lane_i" dev "$dev" table "$lane_mark"
+        ip rule add fwmark "$lane_mark" table "$lane_mark"
       fi
     done
-
-    if [[ "$REAL_IP" == "1" ]]; then
-      iptables -w -t mangle -A OUTPUT -m connmark --mark "$rt_table" -j CONNMARK --restore-mark
-      ip rule add fwmark "$rt_table" table "$rt_table"
-      if (( ECMP_LANES > 1 )); then
-        ip route replace default "${nexthop_args[@]}" table "$rt_table"
-      else
-        ip route replace default dev "$TUN_NAME" table "$rt_table"
-      fi
-    fi
 
     iptables -w -C INPUT ! -i NECO+ -p icmp -j DROP 2>/dev/null || \
       iptables -w -A INPUT ! -i NECO+ -p icmp -j DROP
@@ -914,17 +883,16 @@ apply_protocol_split() {
   local udp_conf="$CONFIG_DIR/tun_${UDP_TUN_ID}.conf"
   [[ ! -f "$tcp_conf" || ! -f "$udp_conf" ]] && return 1
 
-  local tcp_lanes="1" tcp_mode="0" udp_lanes="1"
+  local tcp_lanes="1" udp_lanes="1"
   tcp_lanes=$(grep -E '^ECMP_LANES=' "$tcp_conf" | cut -d'"' -f2)
-  tcp_mode=$(grep -E '^REAL_IP=' "$tcp_conf" | cut -d'"' -f2)
   udp_lanes=$(grep -E '^ECMP_LANES=' "$udp_conf" | cut -d'"' -f2)
 
   local tcp_target udp_target
   tcp_target=$(get_tunnel_target_ip "$TCP_TUN_ID" "${tcp_lanes:-1}")
   udp_target=$(get_tunnel_target_ip "$UDP_TUN_ID" "${udp_lanes:-1}")
 
-  apply_port_rules "NECO-SPLIT-TCP" "$tcp_target" "$SPLIT_PORTS" "${tcp_mode:-0}" "tcp" || return 1
-  apply_port_rules "NECO-SPLIT-UDP" "$udp_target" "$SPLIT_PORTS" "0" "udp" || return 1
+  apply_port_rules "NECO-SPLIT-TCP" "$tcp_target" "$SPLIT_PORTS" "tcp" || return 1
+  apply_port_rules "NECO-SPLIT-UDP" "$udp_target" "$SPLIT_PORTS" "udp" || return 1
   return 0
 }
 
@@ -977,7 +945,7 @@ watchdog_loop() {
     shopt -u nullglob
 
     for conf in "${files[@]}"; do
-      local TUN_ID="" TUN_NAME="" LOCATION="" IP_LOCAL_IRAN="" IP_LOCAL_FOREIGN="" REAL_IP="" ECMP_LANES=""
+      local TUN_ID="" TUN_NAME="" LOCATION="" IP_LOCAL_IRAN="" IP_LOCAL_FOREIGN="" ECMP_LANES=""
       # shellcheck disable=SC1090
       source "$conf"
       ECMP_LANES="${ECMP_LANES:-1}"
@@ -1005,11 +973,6 @@ watchdog_loop() {
         echo "[$(date '+%Y-%m-%d %H:%M:%S')] $TUN_NAME unresponsive ($target_ip). Rebuilding tunnel & ECMP lanes..." >> "$WATCHDOG_LOG"
         apply_tunnel "$conf" >/dev/null 2>&1
         apply_protocol_split >/dev/null 2>&1 || true
-      elif [[ "$LOCATION" == "1" && "${REAL_IP:-0}" == "2" ]]; then
-        local safe_tag="${TUN_NAME//[^a-zA-Z0-9_-]/_}"
-        if ! systemctl is-active --quiet "neco-haproxy-${safe_tag}.service" 2>/dev/null; then
-          systemctl restart "neco-haproxy-${safe_tag}.service" >/dev/null 2>&1
-        fi
       fi
     done
 
@@ -1027,21 +990,19 @@ watchdog_loop() {
         local b_conf="$CONFIG_DIR/tun_${BACKUP_ID}.conf"
 
         if [[ -f "$p_conf" && -f "$b_conf" ]]; then
-          local p_loc="" p_ping_peer="" p_ports="" p_name="" p_mode="0" p_lanes="1"
-          local b_ping_peer="" b_name="" b_mode="0" b_lanes="1"
+          local p_loc="" p_ping_peer="" p_ports="" p_name="" p_lanes="1"
+          local b_ping_peer="" b_name="" b_lanes="1"
           p_loc=$(grep -E '^LOCATION=' "$p_conf" | cut -d'"' -f2)
           p_ping_peer=$(grep -E '^IP_LOCAL_FOREIGN=' "$p_conf" | cut -d'"' -f2)
           p_ports=$(grep -E '^PORTS=' "$p_conf" | cut -d'"' -f2)
           p_name=$(grep -E '^TUN_NAME=' "$p_conf" | cut -d'"' -f2)
-          p_mode=$(grep -E '^REAL_IP=' "$p_conf" | cut -d'"' -f2)
           p_lanes=$(grep -E '^ECMP_LANES=' "$p_conf" | cut -d'"' -f2)
-          p_mode="${p_mode:-0}"; p_lanes="${p_lanes:-1}"
+          p_lanes="${p_lanes:-1}"
 
           b_ping_peer=$(grep -E '^IP_LOCAL_FOREIGN=' "$b_conf" | cut -d'"' -f2)
           b_name=$(grep -E '^TUN_NAME=' "$b_conf" | cut -d'"' -f2)
-          b_mode=$(grep -E '^REAL_IP=' "$b_conf" | cut -d'"' -f2)
           b_lanes=$(grep -E '^ECMP_LANES=' "$b_conf" | cut -d'"' -f2)
-          b_mode="${b_mode:-0}"; b_lanes="${b_lanes:-1}"
+          b_lanes="${b_lanes:-1}"
 
           local p_dnat_target b_dnat_target
           p_dnat_target=$(get_tunnel_target_ip "$PRIMARY_ID" "$p_lanes")
@@ -1067,7 +1028,7 @@ watchdog_loop() {
                 if (( b_loss < MAX_LOSS && b_loss <= p_loss )); then
                   clear_nat_tag "$p_name"
                   clear_nat_tag "${b_name}-FO"
-                  apply_port_rules "${b_name}-FO" "$b_dnat_target" "$p_ports" "$b_mode" "all"
+                  apply_port_rules "${b_name}-FO" "$b_dnat_target" "$p_ports" "all"
                   sed -i 's|^FAILOVER_ACTIVE=.*|FAILOVER_ACTIVE="1"|' "$FAILOVER_CONF"
                   healthy_streak=0
                   echo "[$(date '+%Y-%m-%d %H:%M:%S')] [SMART FAILOVER] $p_name degraded (loss:${p_loss}%, ping:${p_avg}ms, jitter:${p_jit}ms). Switched to $b_name (loss:${b_loss}%, ping:${b_avg}ms, jitter:${b_jit}ms)!" >> "$WATCHDOG_LOG"
@@ -1081,7 +1042,7 @@ watchdog_loop() {
                 if (( healthy_streak >= 2 )); then
                   clear_nat_tag "${b_name}-FO"
                   clear_nat_tag "$p_name"
-                  apply_port_rules "$p_name" "$p_dnat_target" "$p_ports" "$p_mode" "all"
+                  apply_port_rules "$p_name" "$p_dnat_target" "$p_ports" "all"
                   sed -i 's|^FAILOVER_ACTIVE=.*|FAILOVER_ACTIVE="0"|' "$FAILOVER_CONF"
                   healthy_streak=0
                   echo "[$(date '+%Y-%m-%d %H:%M:%S')] [SMART FAILBACK] $p_name recovered (loss:${p_loss}%, ping:${p_avg}ms, jitter:${p_jit}ms). Restored ports -> $p_name!" >> "$WATCHDOG_LOG"
@@ -1324,6 +1285,7 @@ print_peer_sync_command() {
   source "$conf"
   MTU="${MTU:-$DEFAULT_MTU}"
   REAL_IP="${REAL_IP:-0}"
+  [[ "$REAL_IP" == "2" ]] && REAL_IP="1"
   ECMP_LANES="${ECMP_LANES:-1}"
 
   local peer_loc="2" peer_label="FOREIGN (خارج)"
@@ -1390,7 +1352,8 @@ quick_add_tunnel() {
     MTU="$DEFAULT_MTU"
   fi
 
-  if [[ "$REAL_IP" != "0" && "$REAL_IP" != "1" && "$REAL_IP" != "2" ]]; then
+  [[ "$REAL_IP" == "2" ]] && REAL_IP="1"
+  if [[ "$REAL_IP" != "0" && "$REAL_IP" != "1" ]]; then
     REAL_IP="0"
   fi
 
@@ -1441,23 +1404,33 @@ EOF
     apply_protocol_split >/dev/null 2>&1 || true
     local mode_txt="SNAT"
     [[ "$REAL_IP" == "1" ]] && mode_txt="REAL-IP"
-    [[ "$REAL_IP" == "2" ]] && mode_txt="PROXY-PROTO"
 
-    echo -e "\n${GREEN}[+] One-Click Sync Complete! Tunnel $TUN_NAME [${mode_txt} | ${ECMP_LANES}x ECMP] is active & saved!${RESET}"
-    local peer_tun_ip
+    echo -e "\n${GREEN}[+] One-Click Sync Complete! Tunnel $TUN_NAME [${mode_txt} | ${ECMP_LANES}x Lanes] is active & saved!${RESET}"
     if [[ "$LOCATION" == "1" ]]; then
-      peer_tun_ip="$IP_LOCAL_FOREIGN"
-      echo -e "${YELLOW}    Role: IRAN | Local: $IP_LOCAL_IRAN <-> Remote: $IP_LOCAL_FOREIGN | MTU: $MTU | Ports: $PORTS${RESET}"
+      echo -e "${YELLOW}    Role: IRAN | MTU: $MTU | Ports: $PORTS${RESET}"
     else
-      peer_tun_ip="$IP_LOCAL_IRAN"
-      echo -e "${YELLOW}    Role: FOREIGN | Local: $IP_LOCAL_FOREIGN <-> Remote: $IP_LOCAL_IRAN | MTU: $MTU${RESET}"
+      echo -e "${YELLOW}    Role: FOREIGN | MTU: $MTU${RESET}"
     fi
 
-    echo -e "${YELLOW}[*] Verifying tunnel connectivity ($peer_tun_ip)...${RESET}"
-    if ping -I "$TUN_NAME" -c 3 -W 2 "$peer_tun_ip" >/dev/null 2>&1; then
-      echo -e "${GREEN}[+] Tunnel $TUN_NAME is UP and reachable! Both servers are now synced.${RESET}"
-    else
-      echo -e "${YELLOW}[!] Tunnel created, waiting for peer server ($peer_tun_ip) to come online.${RESET}"
+    local l unsynced=0
+    for (( l=1; l<=ECMP_LANES; l++ )); do
+      local l_dev l_peer
+      l_dev=$(get_lane_dev "$TUN_ID" "$l")
+      if [[ "$LOCATION" == "1" ]]; then
+        l_peer=$(get_lane_foreign_ip "$TUN_ID" "$l")
+      else
+        l_peer=$(get_lane_iran_ip "$TUN_ID" "$l")
+      fi
+      if ping -I "$l_dev" -c 2 -W 2 "$l_peer" >/dev/null 2>&1; then
+        echo -e "    ${GREEN}[OK] Lane ${l} ($l_dev <-> $l_peer) is UP${RESET}"
+      else
+        unsynced=1
+        echo -e "    ${YELLOW}[..] Lane ${l} ($l_dev <-> $l_peer) waiting for peer${RESET}"
+      fi
+    done
+
+    if [[ "$unsynced" -eq 0 ]]; then
+      echo -e "${GREEN}[+] All ${ECMP_LANES}x GRE lanes are UP and synced!${RESET}"
     fi
     return 0
   else
@@ -1535,19 +1508,14 @@ add_tunnel() {
     fi
   fi
 
-  echo -e "\nSelect IP Forwarding Mode:"
-  echo -e "1 - ${YELLOW}SNAT Mode (Default)${RESET}              -> استاندارد و مخفی (آی‌پی تانل به خارج می‌رسد)"
-  echo -e "2 - ${GREEN}Proxy-Protocol Mode (Recommended)${RESET} -> تانل مخفی SNAT + ارسال آی‌پی واقعی به 3x-ui (مخصوص IP Limit)"
-  echo -e "3 - ${CYAN}Real-IP Mode (Raw Kernel)${RESET}       -> انتقال مستقیم آی‌پی کاربر در هدر تانل"
-  read -r -p "Enter mode (1-3) [Default: 1]: " MODE_CHOICE
+  echo -e "\nSelect IP Forwarding Mode (must match on BOTH IRAN & FOREIGN):"
+  echo -e "1 - ${YELLOW}SNAT Mode (Default)${RESET}            -> استاندارد (آی‌پی تانل به خارج می‌رسد)"
+  echo -e "2 - ${GREEN}Real-IP Mode (3x-ui IP Limit)${RESET} -> انتقال آی‌پی واقعی کاربر به خارج (سازگار با ۱ تا ۴ کانال)"
+  read -r -p "Enter mode (1 or 2) [Default: 1]: " MODE_CHOICE
   MODE_CHOICE="${MODE_CHOICE:-1}"
 
   local REAL_IP="0"
-  if [[ "$MODE_CHOICE" == "2" ]]; then
-    REAL_IP="2"
-  elif [[ "$MODE_CHOICE" == "3" ]]; then
-    REAL_IP="1"
-  fi
+  [[ "$MODE_CHOICE" == "2" ]] && REAL_IP="1"
 
   local TUN_NAME="NECO-${TUN_ID}"
   local IP_LOCAL_FOREIGN="10.10.${TUN_ID}.1"
@@ -1571,9 +1539,8 @@ EOF
     setup_systemd
     apply_protocol_split >/dev/null 2>&1 || true
     local mode_txt="SNAT"
-    [[ "$REAL_IP" == "1" ]] && mode_txt="REAL-IP"
-    [[ "$REAL_IP" == "2" ]] && mode_txt="PROXY-PROTO"
-    echo -e "${GREEN}[+] Tunnel $TUN_NAME created [${mode_txt} | ${ECMP_LANES}x ECMP] with full hardware & kernel optimizations!${RESET}"
+    [[ "$REAL_IP" == "1" ]] && mode_txt="REAL-IP (3x-ui IP Limit Ready)"
+    echo -e "${GREEN}[+] Tunnel $TUN_NAME created [${mode_txt} | ${ECMP_LANES}x Lanes] with full hardware & kernel optimizations!${RESET}"
     if [[ "$LOCATION" == "1" ]]; then
       echo -e "${YELLOW}    Local: $IP_LOCAL_IRAN <-> Remote: $IP_LOCAL_FOREIGN | MTU: $MTU | Ports: $PORTS${RESET}"
     else
@@ -1598,8 +1565,8 @@ list_tunnels() {
     return 1
   fi
 
-  printf "%-4s %-9s %-8s %-12s %-6s %-16s %-13s %-5s %-14s %-13s %-6s\n" "ID" "NAME" "ROLE" "MODE" "LANES" "PEER IP" "LOCAL TUN" "MTU" "PORTS" "TRAFFIC" "STATUS"
-  echo "------------------------------------------------------------------------------------------------------------------------"
+  printf "%-4s %-9s %-8s %-9s %-6s %-16s %-13s %-5s %-15s %-14s %-6s\n" "ID" "NAME" "ROLE" "MODE" "LANES" "PEER IP" "LOCAL TUN" "MTU" "PORTS" "TRAFFIC" "STATUS"
+  echo "--------------------------------------------------------------------------------------------------------------------"
 
   for conf in "${files[@]}"; do
     local TUN_ID="" TUN_NAME="" LOCATION="" IP_IRAN="" IP_FOREIGN="" IP_LOCAL_IRAN="" IP_LOCAL_FOREIGN="" PORTS="" MTU="" REAL_IP="" ECMP_LANES=""
@@ -1607,12 +1574,11 @@ list_tunnels() {
     source "$conf"
     MTU="${MTU:-$DEFAULT_MTU}"
     REAL_IP="${REAL_IP:-0}"
+    [[ "$REAL_IP" == "2" ]] && REAL_IP="1"
     ECMP_LANES="${ECMP_LANES:-1}"
 
     local role peer_ip local_tun ports_disp status traffic_disp mode_disp
-    if [[ "$REAL_IP" == "2" ]]; then
-      mode_disp="PROXY-PROTO"
-    elif [[ "$REAL_IP" == "1" ]]; then
+    if [[ "$REAL_IP" == "1" ]]; then
       mode_disp="REAL-IP"
     else
       mode_disp="SNAT"
@@ -1646,7 +1612,7 @@ list_tunnels() {
       traffic_disp="-"
     fi
 
-    printf "%-4s %-9s %-8s %-12s %-6s %-16s %-13s %-5s %-14s %-13s %b\n" "$TUN_ID" "$TUN_NAME" "$role" "$mode_disp" "${ECMP_LANES}x" "$peer_ip" "$local_tun" "$MTU" "$ports_disp" "$traffic_disp" "$status"
+    printf "%-4s %-9s %-8s %-9s %-6s %-16s %-13s %-5s %-15s %-14s %b\n" "$TUN_ID" "$TUN_NAME" "$role" "$mode_disp" "${ECMP_LANES}x" "$peer_ip" "$local_tun" "$MTU" "$ports_disp" "$traffic_disp" "$status"
   done
   return 0
 }
@@ -1764,17 +1730,17 @@ edit_ecmp_lanes() {
 
   if apply_tunnel "$conf"; then
     apply_protocol_split >/dev/null 2>&1 || true
-    echo -e "${GREEN}[+] $TUN_NAME updated to ${NEW_LANES}x Parallel ECMP Lanes!${RESET}"
+    echo -e "${GREEN}[+] $TUN_NAME updated to ${NEW_LANES}x Parallel Lanes!${RESET}"
     print_peer_sync_command "$conf"
   else
     echo -e "${RED}[!] Failed to reapply tunnel $TUN_NAME.${RESET}"
   fi
 }
 
-change_tunnel_mode() {
+toggle_real_ip() {
   list_tunnels || return
   echo ""
-  read -r -p "Enter Tunnel ID to change forwarding mode: " TUN_ID
+  read -r -p "Enter Tunnel ID to toggle Real-IP / SNAT mode: " TUN_ID
   local conf="$CONFIG_DIR/tun_${TUN_ID}.conf"
 
   if [[ ! -f "$conf" ]]; then
@@ -1782,23 +1748,17 @@ change_tunnel_mode() {
     return
   fi
 
-  local TUN_NAME=""
+  local TUN_NAME="" REAL_IP=""
   # shellcheck disable=SC1090
   source "$conf"
+  REAL_IP="${REAL_IP:-0}"
+  [[ "$REAL_IP" == "2" ]] && REAL_IP="1"
 
-  echo -e "\nSelect New Mode for ${CYAN}$TUN_NAME${RESET}:"
-  echo -e "1 - ${YELLOW}SNAT Mode${RESET}              -> استاندارد و مخفی (بدون ارسال آی‌پی کاربر)"
-  echo -e "2 - ${GREEN}Proxy-Protocol Mode${RESET}    -> تانل مخفی SNAT + ارسال آی‌پی واقعی به 3x-ui (پیشنهادی برای IP Limit)"
-  echo -e "3 - ${CYAN}Real-IP Mode${RESET}           -> انتقال مستقیم آی‌پی کاربر در هدر تانل"
-  read -r -p "Enter choice (1-3): " M_CHOICE
-
-  local new_mode="" mode_label=""
-  case "$M_CHOICE" in
-    1) new_mode="0"; mode_label="SNAT Mode" ;;
-    2) new_mode="2"; mode_label="Proxy-Protocol Mode" ;;
-    3) new_mode="1"; mode_label="Real-IP Mode" ;;
-    *) echo -e "${RED}[!] Invalid choice.${RESET}"; return ;;
-  esac
+  local new_mode="1" mode_label="Real-IP Mode (انتقال آی‌پی واقعی کاربر)"
+  if [[ "$REAL_IP" == "1" ]]; then
+    new_mode="0"
+    mode_label="SNAT Mode (حالت استاندارد)"
+  fi
 
   remove_tunnel_runtime "$conf"
   if grep -q '^REAL_IP=' "$conf"; then
@@ -1809,12 +1769,8 @@ change_tunnel_mode() {
 
   if apply_tunnel "$conf"; then
     apply_protocol_split >/dev/null 2>&1 || true
-    echo -e "${GREEN}[+] $TUN_NAME updated to ${mode_label}!${RESET}"
-    if [[ "$new_mode" == "2" ]]; then
-      echo -e "${YELLOW}[*] یادآوری: در پنل 3x-ui سرور خارج، وارد تنظیمات اینباند شوید و گزینه Accept Proxy Protocol را فعال کنید.${RESET}"
-    elif [[ "$new_mode" == "1" ]]; then
-      print_peer_sync_command "$conf"
-    fi
+    echo -e "${GREEN}[+] $TUN_NAME switched to ${mode_label}!${RESET}"
+    print_peer_sync_command "$conf"
   else
     echo -e "${RED}[!] Failed to reapply tunnel $TUN_NAME.${RESET}"
   fi
@@ -1904,42 +1860,37 @@ test_tunnel() {
     return
   fi
 
-  local LOCATION="" IP_LOCAL_IRAN="" IP_LOCAL_FOREIGN="" TUN_NAME="" ECMP_LANES=""
+  local LOCATION="" TUN_NAME="" ECMP_LANES=""
   # shellcheck disable=SC1090
   source "$conf"
   ECMP_LANES="${ECMP_LANES:-1}"
 
-  local target_ip
-  if [[ "$LOCATION" == "1" ]]; then
-    target_ip="$IP_LOCAL_FOREIGN"
-  else
-    target_ip="$IP_LOCAL_IRAN"
-  fi
-
-  echo -e "${YELLOW}[*] Measuring Latency, Jitter & Packet Loss on $TUN_NAME ($target_ip)...${RESET}"
-  local metrics loss avg jit rest
-  metrics=$(measure_tunnel_metrics "$TUN_NAME" "$target_ip")
-  loss="${metrics%%|*}"
-  rest="${metrics#*|}"
-  avg="${rest%%|*}"
-  jit="${rest##*|}"
-
-  if (( loss < 100 )); then
-    echo -e "${GREEN}[+] $TUN_NAME Reachable -> Ping: ${avg} ms | Jitter: ${jit} ms | Packet Loss: ${loss}%${RESET}"
-    if (( ECMP_LANES > 1 )); then
-      local l
-      for (( l=2; l<=ECMP_LANES; l++ )); do
-        local offset=$(((l - 2) * 4))
-        local l_peer="10.11.${TUN_ID}.$((offset + 1))"
-        [[ "$LOCATION" == "2" ]] && l_peer="10.11.${TUN_ID}.$((offset + 2))"
-        local l_m l_loss l_avg l_jit l_rest
-        l_m=$(measure_tunnel_metrics "NECO-${TUN_ID}-L${l}" "$l_peer")
-        l_loss="${l_m%%|*}"; l_rest="${l_m#*|}"; l_avg="${l_rest%%|*}"; l_jit="${l_rest##*|}"
-        echo -e "    ${CYAN}Lane ${l} (NECO-${TUN_ID}-L${l})${RESET} -> Ping: ${GREEN}${l_avg} ms${RESET} | Jitter: ${GREEN}${l_jit} ms${RESET} | Loss: ${GREEN}${l_loss}%${RESET}"
-      done
+  echo -e "${YELLOW}[*] Measuring Latency, Jitter & Packet Loss across ${ECMP_LANES}x lane(s) of $TUN_NAME...${RESET}"
+  local l unsynced=0 any_ok=0
+  for (( l=1; l<=ECMP_LANES; l++ )); do
+    local l_dev l_peer l_m l_loss l_avg l_jit l_rest
+    l_dev=$(get_lane_dev "$TUN_ID" "$l")
+    if [[ "$LOCATION" == "1" ]]; then
+      l_peer=$(get_lane_foreign_ip "$TUN_ID" "$l")
+    else
+      l_peer=$(get_lane_iran_ip "$TUN_ID" "$l")
     fi
-  else
-    echo -e "${RED}[!] Ping failed (100% loss). Check that NECO-${TUN_ID} is set up on the peer server.${RESET}"
+
+    l_m=$(measure_tunnel_metrics "$l_dev" "$l_peer")
+    l_loss="${l_m%%|*}"; l_rest="${l_m#*|}"; l_avg="${l_rest%%|*}"; l_jit="${l_rest##*|}"
+    if (( l_loss < 100 )); then
+      any_ok=1
+      echo -e "  ${CYAN}Lane ${l} ($l_dev <-> $l_peer)${RESET} -> Ping: ${GREEN}${l_avg} ms${RESET} | Jitter: ${GREEN}${l_jit} ms${RESET} | Loss: ${GREEN}${l_loss}%${RESET}"
+    else
+      unsynced=1
+      echo -e "  ${RED}[!] Lane ${l} ($l_dev <-> $l_peer) -> 100% Loss (سرور مقابل هنوز همگام نشده است)${RESET}"
+    fi
+  done
+
+  if [[ "$any_ok" -eq 0 ]]; then
+    echo -e "${RED}[!] Tunnel $TUN_NAME unreachable. Run option 8 and paste the sync command on the peer server.${RESET}"
+  elif [[ "$unsynced" -eq 1 ]]; then
+    echo -e "${YELLOW}[*] برخی کانال‌ها هنوز روی سرور مقابل ساخته نشده‌اند. گزینه 8 را بزنید و دستور همگام‌سازی را روی سرور مقابل اجرا کنید.${RESET}"
   fi
 }
 
@@ -2008,20 +1959,20 @@ check_status() {
   shopt -s nullglob
   local found=0
   for conf in "$CONFIG_DIR"/tun_*.conf; do
-    local TUN_ID="" TUN_NAME="" REAL_IP="" ECMP_LANES=""
+    local TUN_NAME="" REAL_IP="" ECMP_LANES=""
     # shellcheck disable=SC1090
     source "$conf"
+    [[ "$REAL_IP" == "2" ]] && REAL_IP="1"
     ECMP_LANES="${ECMP_LANES:-1}"
     if ip link show "$TUN_NAME" >/dev/null 2>&1; then
       found=1
       local cur_mtu tx_q rps_val qdisc_root mode_badge="SNAT"
       [[ "${REAL_IP:-0}" == "1" ]] && mode_badge="REAL-IP"
-      [[ "${REAL_IP:-0}" == "2" ]] && mode_badge="PROXY-PROTO"
       cur_mtu=$(ip -o link show "$TUN_NAME" | awk '{for(i=1;i<=NF;i++) if($i=="mtu") print $(i+1)}')
       tx_q=$(cat "/sys/class/net/${TUN_NAME}/tx_queue_len" 2>/dev/null || echo "N/A")
       rps_val=$(cat "/sys/class/net/${TUN_NAME}/queues/rx-0/rps_cpus" 2>/dev/null || echo "N/A")
       qdisc_root=$(tc qdisc show dev "$TUN_NAME" 2>/dev/null | awk 'NR==1{print $2}')
-      echo -e "  ${YELLOW}${TUN_NAME}${RESET} [${GREEN}${mode_badge}${RESET} | ${CYAN}${ECMP_LANES}x ECMP${RESET}] -> MTU: ${GREEN}${cur_mtu}${RESET} | TXQ: ${GREEN}${tx_q}${RESET} | Qdisc: ${GREEN}${qdisc_root:-noqueue}${RESET} | RPS/XPS: ${GREEN}${rps_val}${RESET}"
+      echo -e "  ${YELLOW}${TUN_NAME}${RESET} [${GREEN}${mode_badge}${RESET} | ${CYAN}${ECMP_LANES}x Lanes${RESET}] -> MTU: ${GREEN}${cur_mtu}${RESET} | TXQ: ${GREEN}${tx_q}${RESET} | Qdisc: ${GREEN}${qdisc_root:-noqueue}${RESET} | RPS/XPS: ${GREEN}${rps_val}${RESET}"
     fi
   done
   shopt -u nullglob
@@ -2054,12 +2005,12 @@ while true; do
   echo "========================================="
   echo -e "${RESET}"
   echo -e "0  - ${GREEN}Connection, MTU & Speed Test (تست اتصال و سرعت ترکیبی)${RESET}"
-  echo "1  - Add New Tunnel (Single / Multi-GRE ECMP / Proxy-Protocol)"
+  echo "1  - Add New Tunnel (Single / 4x Parallel / Real-IP)"
   echo "2  - List Tunnels, Lanes, Mode, Traffic & Status"
   echo "3  - Edit Tunnel Ports (IRAN)"
   echo "4  - Edit Tunnel MTU (Auto-MSS)"
-  echo -e "5  - ${CYAN}Change Forwarding Mode (SNAT / Proxy-Protocol / Real-IP)${RESET}"
-  echo "6  - Edit Parallel ECMP Lanes (تانل موازی چندمسیره)"
+  echo -e "5  - ${CYAN}Toggle Real-IP / SNAT Mode (محدودیت کاربر 3x-ui)${RESET}"
+  echo "6  - Edit Parallel ECMP Lanes (تانل موازی ۱ تا ۴ کانال)"
   echo "7  - Protocol Split Routing (تفکیک ترافیک TCP و UDP بین دو تانل)"
   echo -e "8  - ${GREEN}Get One-Click Peer Sync Command (دستور نصب و تانل خودکار سرور مقابل)${RESET}"
   echo "9  - Bulk Update Server IP (IRAN / FOREIGN)"
@@ -2079,7 +2030,7 @@ while true; do
     2) list_tunnels ;;
     3) edit_ports ;;
     4) edit_mtu ;;
-    5) change_tunnel_mode ;;
+    5) toggle_real_ip ;;
     6) edit_ecmp_lanes ;;
     7) manage_protocol_split ;;
     8) show_peer_sync_menu ;;
