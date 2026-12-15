@@ -8,6 +8,9 @@ RESET=$(tput sgr0)
 
 CONFIG_DIR="/etc/neco-gre"
 CONFIG_FILE="$CONFIG_DIR/tunnels.conf"
+BIN_PATH="/usr/local/bin/neco-gre"
+SERVICE_FILE="/etc/systemd/system/neco-gre.service"
+
 mkdir -p "$CONFIG_DIR"
 touch "$CONFIG_FILE"
 
@@ -149,6 +152,35 @@ apply_all_tunnels() {
     echo -e "${GREEN}[+] All tunnels applied successfully.${RESET}"
 }
 
+setup_persistence() {
+    local CURRENT_SCRIPT
+    CURRENT_SCRIPT=$(realpath "$0" 2>/dev/null || echo "$0")
+
+    if [[ -f "$CURRENT_SCRIPT" && "$CURRENT_SCRIPT" != "$BIN_PATH" ]]; then
+        cp -f "$CURRENT_SCRIPT" "$BIN_PATH" 2>/dev/null
+        chmod +x "$BIN_PATH" 2>/dev/null
+    fi
+
+    if [[ -f "$BIN_PATH" ]] && command -v systemctl >/dev/null 2>&1; then
+        cat <<EOF > "$SERVICE_FILE"
+[Unit]
+Description=Neco GRE Tunnel Persistence Service
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=$BIN_PATH --restore
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target
+EOF
+        systemctl daemon-reload >/dev/null 2>&1
+        systemctl enable neco-gre.service >/dev/null 2>&1
+    fi
+}
+
 add_tunnel() {
     local next_id=$(get_next_id)
     echo -e "${YELLOW}--- Add New Tunnel (ID: $next_id | Interface: neco-$next_id) ---${RESET}"
@@ -190,7 +222,8 @@ add_tunnel() {
     echo "${next_id}|${LOCATION}|${IP_IRAN}|${IP_FOREIGN}|${PORTS}|${SSH_PORT}|${FWD_MODE}" >> "$CONFIG_FILE"
     apply_single_tunnel "$next_id" "$LOCATION" "$IP_IRAN" "$IP_FOREIGN" "$FWD_MODE"
     rebuild_nat
-    echo -e "${GREEN}[+] Tunnel neco-${next_id} created and active (Mode: ${FWD_MODE}).${RESET}"
+    setup_persistence
+    echo -e "${GREEN}[+] Tunnel neco-${next_id} created and active (Mode: ${FWD_MODE} | Auto-Start on Reboot: Enabled).${RESET}"
 }
 
 list_tunnels() {
@@ -443,6 +476,15 @@ delete_tunnel() {
         echo -e "${GREEN}[+] Tunnel neco-${DEL_ID} deleted.${RESET}"
     fi
 }
+
+# Handle boot restore execution
+if [[ "$1" == "--restore" ]]; then
+    apply_all_tunnels
+    exit 0
+fi
+
+# Ensure systemd service is installed and enabled automatically
+setup_persistence
 
 while true; do
     show_banner
