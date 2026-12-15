@@ -1,305 +1,469 @@
 #!/bin/bash
 
-CYAN=$(tput setaf 6 2>/dev/null || echo '\033[0;36m')
-GREEN=$(tput setaf 2 2>/dev/null || echo '\033[0;32m')
-YELLOW=$(tput setaf 3 2>/dev/null || echo '\033[1;33m')
-RED=$(tput setaf 1 2>/dev/null || echo '\033[0;31m')
-RESET=$(tput sgr0 2>/dev/null || echo '\033[0m')
+CYAN=$(tput setaf 6)
+YELLOW=$(tput setaf 3)
+GREEN=$(tput setaf 2)
+RED=$(tput setaf 1)
+RESET=$(tput sgr0)
 
-CONF_FILE="/etc/neco-gre.conf"
-BIN_PATH="/usr/local/bin/neco-gre"
-SERVICE_PATH="/etc/systemd/system/neco-gre.service"
-LANES=4
+CONFIG_DIR="/etc/neco-gre"
+CONFIG_FILE="$CONFIG_DIR/tunnels.conf"
+mkdir -p "$CONFIG_DIR"
+touch "$CONFIG_FILE"
 
-if [[ $EUID -ne 0 ]]; then
-  echo -e "${RED}[!] Please run as root (sudo).${RESET}"
-  exit 1
-fi
-
-cleanup_all() {
-  for i in 1 2 3 4; do
-    local mark=$((100 + i))
-    ip link set "neco-gre${i}" down 2>/dev/null || true
-    ip tunnel del "neco-gre${i}" 2>/dev/null || true
-    while ip rule del fwmark "$mark" table "$mark" 2>/dev/null; do :; done
-    ip route flush table "$mark" 2>/dev/null || true
-    while iptables -t mangle -D PREROUTING -i "neco-gre${i}" -j CONNMARK --set-mark "$mark" 2>/dev/null; do :; done
-  done
-
-  ip route del 10.10.10.1/32 2>/dev/null || true
-  ip route del 10.10.10.2/32 2>/dev/null || true
-  ip addr del 10.10.10.1/32 dev lo 2>/dev/null || true
-  ip addr del 10.10.10.2/32 dev lo 2>/dev/null || true
-
-  iptables-save -t nat 2>/dev/null | grep 'NECO-GRE' | sed 's/^-A /-D /' | while read -r rule; do
-    # shellcheck disable=SC2086
-    eval "iptables -t nat $rule" 2>/dev/null || true
-  done
-
-  iptables-save -t mangle 2>/dev/null | grep 'NECO-ECMP' | sed 's/^-A /-D /' | while read -r rule; do
-    # shellcheck disable=SC2086
-    eval "iptables -t mangle $rule" 2>/dev/null || true
-  done
-  iptables -t mangle -F NECO-ECMP 2>/dev/null || true
-  iptables -t mangle -X NECO-ECMP 2>/dev/null || true
-
-  while iptables -t mangle -D PREROUTING ! -i neco-gre+ -m connmark ! --mark 0 -j CONNMARK --restore-mark 2>/dev/null; do :; done
-  while iptables -t mangle -D OUTPUT -m connmark ! --mark 0 -j CONNMARK --restore-mark 2>/dev/null; do :; done
-  while iptables -t mangle -D FORWARD -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null; do :; done
-  while iptables -D INPUT ! -i neco-gre+ -p icmp -j DROP 2>/dev/null; do :; done
+show_banner() {
+    echo -e "${CYAN}"
+    echo "===================================="
+    echo "   GitHub: neco"
+    echo "   GRE Tunnel Setup Script"
+    echo "===================================="
+    echo -e "${RESET}"
 }
 
-setup_iran_pinning() {
-  local ports_str="$1"
-  local plain_ports=()
+get_next_id() {
+    local max_id=0
+    while IFS='|' read -r id loc ip_ir ip_fo ports ssh_port fwd_mode; do
+        [[ -z "$id" ]] && continue
+        if (( id > max_id )); then
+            max_id=$id
+        fi
+    done < "$CONFIG_FILE"
+    echo $((max_id + 1))
+}
 
-  iptables -t mangle -A PREROUTING ! -i neco-gre+ -m connmark ! --mark 0 -j CONNMARK --restore-mark
-  iptables -t mangle -N NECO-ECMP
+get_subnet_octet() {
+    local id=$1
+    echo $((29 + id))
+}
 
-  for i in 1 2 3; do
-    local rem=$((5 - i))
-    local mark=$((100 + i))
-    iptables -t mangle -A NECO-ECMP -m connmark --mark 0 -m statistic --mode nth --every "$rem" --packet 0 -j CONNMARK --set-mark "$mark"
-  done
-  iptables -t mangle -A NECO-ECMP -m connmark --mark 0 -j CONNMARK --set-mark 104
-  iptables -t mangle -A NECO-ECMP -j CONNMARK --restore-mark
+rebuild_nat() {
+    # Remove only previous neco tunnel PREROUTING rules (132.168.x.x)
+    iptables -t nat -S PREROUTING 2>/dev/null | grep "132\.168\." | sed 's/^-A /-D /' | while read -r rule; do
+        iptables -t nat $rule 2>/dev/null
+    done
 
-  IFS=',' read -ra items <<< "$ports_str"
-  for item in "${items[@]}"; do
-    [[ -z "$item" ]] && continue
-    if [[ "$item" == *">"* ]]; then
-      local in_p="${item%%>*}"
-      iptables -t mangle -A PREROUTING ! -i neco-gre+ -p tcp --dport "$in_p" -m conntrack --ctstate NEW -j NECO-ECMP
-      iptables -t mangle -A PREROUTING ! -i neco-gre+ -p udp --dport "$in_p" -m conntrack --ctstate NEW -j NECO-ECMP
-    else
-      plain_ports+=("$item")
+    # Remove only previous neco POSTROUTING MASQUERADE rules
+    iptables -t nat -S POSTROUTING 2>/dev/null | grep -E "^-A POSTROUTING (-o neco-[0-9]+ )?-j MASQUERADE$" | sed 's/^-A /-D /' | while read -r rule; do
+        iptables -t nat $rule 2>/dev/null
+    done
+
+    local has_iran=0
+    local has_masq=0
+    local has_realip=0
+
+    while IFS='|' read -r id loc ip_ir ip_fo ports ssh_port fwd_mode; do
+        [[ -z "$id" ]] && continue
+        fwd_mode=${fwd_mode:-masquerade}
+
+        if [[ "$loc" == "1" ]]; then
+            has_iran=1
+            local octet=$(get_subnet_octet "$id")
+            local IRAN_TUN_IP="132.168.${octet}.2"
+            local FOREIGN_TUN_IP="132.168.${octet}.1"
+            ssh_port=${ssh_port:-22}
+
+            if [[ "$fwd_mode" == "realip" ]]; then
+                has_realip=1
+            else
+                has_masq=1
+            fi
+
+            if [[ "$ports" == "all" || -z "$ports" ]]; then
+                iptables -t nat -A PREROUTING -p tcp --dport "$ssh_port" -j DNAT --to-destination "$IRAN_TUN_IP"
+                iptables -t nat -A PREROUTING -j DNAT --to-destination "$FOREIGN_TUN_IP"
+            else
+                IFS=',' read -ra PORT_ARR <<< "${ports// /}"
+                for p in "${PORT_ARR[@]}"; do
+                    [[ -z "$p" ]] && continue
+                    iptables -t nat -A PREROUTING -p tcp --dport "$p" -j DNAT --to-destination "$FOREIGN_TUN_IP"
+                    iptables -t nat -A PREROUTING -p udp --dport "$p" -j DNAT --to-destination "$FOREIGN_TUN_IP"
+                done
+            fi
+        fi
+    done < "$CONFIG_FILE"
+
+    if [[ "$has_iran" == "1" ]]; then
+        sysctl net.ipv4.ip_forward=1 >/dev/null
+        if [[ "$has_masq" == "1" && "$has_realip" == "0" ]]; then
+            iptables -t nat -A POSTROUTING -j MASQUERADE
+        elif [[ "$has_masq" == "1" && "$has_realip" == "1" ]]; then
+            while IFS='|' read -r id loc ip_ir ip_fo ports ssh_port fwd_mode; do
+                [[ -z "$id" ]] && continue
+                fwd_mode=${fwd_mode:-masquerade}
+                if [[ "$loc" == "1" && "$fwd_mode" == "masquerade" ]]; then
+                    iptables -t nat -A POSTROUTING -o "neco-${id}" -j MASQUERADE
+                fi
+            done < "$CONFIG_FILE"
+        fi
     fi
-  done
-
-  if [[ ${#plain_ports[@]} -gt 0 ]]; then
-    local joined
-    joined=$(IFS=','; echo "${plain_ports[*]}")
-    iptables -t mangle -A PREROUTING ! -i neco-gre+ -p tcp -m multiport --dports "$joined" -m conntrack --ctstate NEW -j NECO-ECMP
-    iptables -t mangle -A PREROUTING ! -i neco-gre+ -p udp -m multiport --dports "$joined" -m conntrack --ctstate NEW -j NECO-ECMP
-  fi
 }
 
-apply_ports() {
-  local ports_str="$1"
-  local target_ip="$2"
-  local plain_ports=()
+apply_single_tunnel() {
+    local id=$1
+    local loc=$2
+    local IP_IRAN=$3
+    local IP_FOREIGN=$4
+    local fwd_mode=${5:-masquerade}
 
-  IFS=',' read -ra items <<< "$ports_str"
-  for item in "${items[@]}"; do
-    [[ -z "$item" ]] && continue
-    if [[ "$item" == *">"* ]]; then
-      local in_p="${item%%>*}"
-      local out_p="${item##*>}"
-      iptables -t nat -A PREROUTING -p tcp --dport "$in_p" -m comment --comment "NECO-GRE" -j DNAT --to-destination "${target_ip}:${out_p}"
-      iptables -t nat -A PREROUTING -p udp --dport "$in_p" -m comment --comment "NECO-GRE" -j DNAT --to-destination "${target_ip}:${out_p}"
-    else
-      plain_ports+=("$item")
+    local TUN_NAME="neco-${id}"
+    local octet=$(get_subnet_octet "$id")
+    local IRAN_TUN_IP="132.168.${octet}.2"
+    local FOREIGN_TUN_IP="132.168.${octet}.1"
+    local TABLE_ID=$((100 + id))
+
+    sudo ip tunnel del "$TUN_NAME" 2>/dev/null
+    sudo ip rule del from "$FOREIGN_TUN_IP" table "$TABLE_ID" 2>/dev/null
+    sudo ip route flush table "$TABLE_ID" 2>/dev/null
+
+    if [[ "$loc" == "1" ]]; then
+        echo "[*] Running config for IRAN server ($TUN_NAME | mode: $fwd_mode)..."
+        # sudo iptables -t mangle -A POSTROUTING -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --set-mss 1380
+        # sudo ip link set dev eth0 mtu 1476
+        sudo ip tunnel add "$TUN_NAME" mode gre local "$IP_IRAN" remote "$IP_FOREIGN" ttl 255
+        sudo ip link set "$TUN_NAME" up
+        sudo ip addr add "${IRAN_TUN_IP}/30" dev "$TUN_NAME"
+        sysctl net.ipv4.ip_forward=1
+    elif [[ "$loc" == "2" ]]; then
+        echo "[*] Running config for FOREIGN server ($TUN_NAME | mode: $fwd_mode)..."
+        sudo ip tunnel add "$TUN_NAME" mode gre local "$IP_FOREIGN" remote "$IP_IRAN" ttl 255
+        sudo ip link set "$TUN_NAME" up
+        sudo ip addr add "${FOREIGN_TUN_IP}/30" dev "$TUN_NAME"
+        sudo iptables -C INPUT --proto icmp -j DROP 2>/dev/null || sudo iptables -A INPUT --proto icmp -j DROP
+
+        if [[ "$fwd_mode" == "realip" ]]; then
+            sudo sysctl -w net.ipv4.conf.all.rp_filter=0 >/dev/null
+            sudo sysctl -w "net.ipv4.conf.${TUN_NAME}.rp_filter=0" >/dev/null
+            sudo ip route replace default via "$IRAN_TUN_IP" dev "$TUN_NAME" table "$TABLE_ID"
+            sudo ip rule add from "$FOREIGN_TUN_IP" table "$TABLE_ID"
+        fi
     fi
-  done
-
-  if [[ ${#plain_ports[@]} -gt 0 ]]; then
-    local joined
-    joined=$(IFS=','; echo "${plain_ports[*]}")
-    iptables -t nat -A PREROUTING -p tcp -m multiport --dports "$joined" -m comment --comment "NECO-GRE" -j DNAT --to-destination "$target_ip"
-    iptables -t nat -A PREROUTING -p udp -m multiport --dports "$joined" -m comment --comment "NECO-GRE" -j DNAT --to-destination "$target_ip"
-  fi
 }
 
-apply_tunnel() {
-  [[ ! -f "$CONF_FILE" ]] && exit 1
-  # shellcheck disable=SC1090
-  source "$CONF_FILE"
-  REAL_IP="${REAL_IP:-0}"
+apply_all_tunnels() {
+    while IFS='|' read -r id loc ip_ir ip_fo ports ssh_port fwd_mode; do
+        [[ -z "$id" ]] && continue
+        fwd_mode=${fwd_mode:-masquerade}
+        apply_single_tunnel "$id" "$loc" "$ip_ir" "$ip_fo" "$fwd_mode"
+    done < "$CONFIG_FILE"
+    rebuild_nat
+    echo -e "${GREEN}[+] All tunnels applied successfully.${RESET}"
+}
 
-  cleanup_all
-  modprobe ip_gre 2>/dev/null || true
+add_tunnel() {
+    local next_id=$(get_next_id)
+    echo -e "${YELLOW}--- Add New Tunnel (ID: $next_id | Interface: neco-$next_id) ---${RESET}"
+    echo "Select server location:"
+    echo "1 - IRAN"
+    echo "2 - FOREIGN"
+    read -p "Enter 1 or 2: " LOCATION
 
-  sysctl -w net.ipv4.conf.all.rp_filter=0 >/dev/null 2>&1
-  sysctl -w net.ipv4.conf.default.rp_filter=0 >/dev/null 2>&1
-  sysctl -w net.ipv4.conf.lo.rp_filter=0 >/dev/null 2>&1
-  sysctl -w net.ipv4.fib_multipath_hash_policy=1 >/dev/null 2>&1
+    if [[ "$LOCATION" != "1" && "$LOCATION" != "2" ]]; then
+        echo -e "${RED}[!] Invalid selection. Please enter 1 or 2.${RESET}"
+        return
+    fi
 
-  local nexthops=()
-  for i in $(seq 1 "$LANES"); do
-    local local_ip remote_ip tun_ip peer_ip
-    local mark=$((100 + i))
+    read -p "Enter IRAN server IP: " IP_IRAN
+    read -p "Enter FOREIGN server IP: " IP_FOREIGN
+
+    echo "Select Forward Mode:"
+    echo "1 - Masquerade (Default)"
+    echo "2 - Real IP"
+    read -p "Enter 1 or 2 [default: 1]: " MODE_OPT
+    local FWD_MODE="masquerade"
+    if [[ "$MODE_OPT" == "2" ]]; then
+        FWD_MODE="realip"
+    fi
+
+    local PORTS="all"
+    local SSH_PORT="22"
+
     if [[ "$LOCATION" == "1" ]]; then
-      local_ip="$IP_IRAN"
-      remote_ip="$IP_FOREIGN"
-      tun_ip="10.10.${i}.2/30"
-      peer_ip="10.10.${i}.1"
-    else
-      local_ip="$IP_FOREIGN"
-      remote_ip="$IP_IRAN"
-      tun_ip="10.10.${i}.1/30"
-      peer_ip="10.10.${i}.2"
+        read -p "Enter ports to forward (e.g. 443,8443 or 1000:2000) [default: all]: " INPUT_PORTS
+        PORTS=${INPUT_PORTS:-all}
+        PORTS=${PORTS// /}
+        if [[ "$PORTS" == "all" ]]; then
+            read -p "Enter SSH port to keep on IRAN [default: 22]: " INPUT_SSH
+            SSH_PORT=${INPUT_SSH:-22}
+        fi
     fi
 
-    ip tunnel add "neco-gre${i}" mode gre local "$local_ip" remote "$remote_ip" ttl 255 key "$i"
-    ip link set "neco-gre${i}" up
-    ip addr add "$tun_ip" dev "neco-gre${i}"
-    sysctl -w "net.ipv4.conf.neco-gre${i}.rp_filter=0" >/dev/null 2>&1
-    nexthops+=(nexthop via "$peer_ip" dev "neco-gre${i}" weight 1)
-
-    if [[ "$REAL_IP" == "1" ]]; then
-      ip route replace default via "$peer_ip" dev "neco-gre${i}" table "$mark"
-      ip rule add fwmark "$mark" table "$mark"
-    fi
-  done
-
-  if [[ "$LOCATION" == "1" ]]; then
-    ip addr add 10.10.10.2/32 dev lo
-    ip route replace 10.10.10.1/32 src 10.10.10.2 "${nexthops[@]}"
-
-    sysctl -w net.ipv4.ip_forward=1 >/dev/null 2>&1
-    iptables -t mangle -A FORWARD -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu
-    apply_ports "$PORTS" "10.10.10.1"
-
-    if [[ "$REAL_IP" == "1" ]]; then
-      setup_iran_pinning "$PORTS"
-    else
-      iptables -t nat -A POSTROUTING -o neco-gre+ -m comment --comment "NECO-GRE" -j MASQUERADE
-    fi
-  else
-    ip addr add 10.10.10.1/32 dev lo
-    ip route replace 10.10.10.2/32 src 10.10.10.1 "${nexthops[@]}"
-
-    if [[ "$REAL_IP" == "1" ]]; then
-      for i in $(seq 1 "$LANES"); do
-        iptables -t mangle -A PREROUTING -i "neco-gre${i}" -j CONNMARK --set-mark $((100 + i))
-      done
-      iptables -t mangle -A OUTPUT -m connmark ! --mark 0 -j CONNMARK --restore-mark
-    fi
-
-    iptables -A INPUT ! -i neco-gre+ -p icmp -j DROP
-  fi
+    echo "${next_id}|${LOCATION}|${IP_IRAN}|${IP_FOREIGN}|${PORTS}|${SSH_PORT}|${FWD_MODE}" >> "$CONFIG_FILE"
+    apply_single_tunnel "$next_id" "$LOCATION" "$IP_IRAN" "$IP_FOREIGN" "$FWD_MODE"
+    rebuild_nat
+    echo -e "${GREEN}[+] Tunnel neco-${next_id} created and active (Mode: ${FWD_MODE}).${RESET}"
 }
 
-install_service() {
-  local current_script
-  current_script=$(readlink -f "$0")
-  if [[ "$current_script" != "$BIN_PATH" ]]; then
-    cp "$current_script" "$BIN_PATH"
-    chmod +x "$BIN_PATH"
-  fi
-
-  cat <<EOF > "$SERVICE_PATH"
-[Unit]
-Description=NECO 4-Channel GRE Tunnel
-After=network-online.target
-Wants=network-online.target
-
-[Service]
-Type=oneshot
-ExecStart=$BIN_PATH --apply
-RemainAfterExit=yes
-
-[Install]
-WantedBy=multi-user.target
-EOF
-  systemctl daemon-reload
-  systemctl enable neco-gre.service >/dev/null 2>&1
+list_tunnels() {
+    echo -e "${CYAN}--- Configured Tunnels ---${RESET}"
+    if [[ ! -s "$CONFIG_FILE" ]]; then
+        echo "No tunnels configured."
+        return 1
+    fi
+    printf "%-4s %-8s %-8s %-16s %-16s %-18s %-11s %-10s\n" "ID" "IFACE" "ROLE" "IRAN IP" "FOREIGN IP" "TUNNEL SUBNET" "MODE" "PORTS"
+    echo "--------------------------------------------------------------------------------------------------"
+    while IFS='|' read -r id loc ip_ir ip_fo ports ssh_port fwd_mode; do
+        [[ -z "$id" ]] && continue
+        fwd_mode=${fwd_mode:-masquerade}
+        local role="FOREIGN"
+        [[ "$loc" == "1" ]] && role="IRAN"
+        local octet=$(get_subnet_octet "$id")
+        printf "%-4s %-8s %-8s %-16s %-16s %-18s %-11s %-10s\n" "$id" "neco-$id" "$role" "$ip_ir" "$ip_fo" "132.168.${octet}.0/30" "$fwd_mode" "$ports"
+    done < "$CONFIG_FILE"
+    echo ""
+    return 0
 }
 
-if [[ "$1" == "--apply" ]]; then
-  apply_tunnel
-  exit 0
-fi
+edit_ports() {
+    list_tunnels || return
+    read -p "Enter Tunnel ID to edit ports: " TARGET_ID
+    if ! grep -q "^${TARGET_ID}|" "$CONFIG_FILE"; then
+        echo -e "${RED}[!] Tunnel ID $TARGET_ID not found.${RESET}"
+        return
+    fi
 
-echo -e "${CYAN}"
-echo "===================================="
-echo "      NECO 4-Channel GRE Setup"
-echo "===================================="
-echo -e "${RESET}"
+    local line=$(grep "^${TARGET_ID}|" "$CONFIG_FILE")
+    IFS='|' read -r id loc ip_ir ip_fo ports ssh_port fwd_mode <<< "$line"
+    fwd_mode=${fwd_mode:-masquerade}
 
-echo "Select server location:"
-echo "1 - IRAN"
-echo "2 - FOREIGN"
-echo "3 - Remove Tunnel"
-read -r -p "Enter 1, 2 or 3: " LOCATION
+    if [[ "$loc" != "1" ]]; then
+        echo -e "${YELLOW}[!] Port forwarding rules are only configured on the IRAN server.${RESET}"
+        return
+    fi
 
-if [[ "$LOCATION" == "3" ]]; then
-  cleanup_all
-  systemctl disable neco-gre.service >/dev/null 2>&1 || true
-  rm -f "$CONF_FILE" "$SERVICE_PATH"
-  systemctl daemon-reload 2>/dev/null || true
-  echo -e "${GREEN}[+] All 4 GRE tunnels and rules removed.${RESET}"
-  exit 0
-fi
+    echo "Current ports for neco-${id}: ${YELLOW}${ports}${RESET} (SSH port: ${ssh_port})"
+    echo "1 - Set / Replace ports (e.g. 443,8443 or 1000:2000 or all)"
+    echo "2 - Add port(s) to current list"
+    echo "3 - Remove port(s) from current list"
+    echo "4 - Change excluded SSH port (when mode is all)"
+    read -p "Select option: " P_OPT
 
-if [[ "$LOCATION" != "1" && "$LOCATION" != "2" ]]; then
-  echo -e "${RED}[!] Invalid selection. Please enter 1, 2 or 3.${RESET}"
-  exit 1
-fi
+    case "$P_OPT" in
+        1)
+            read -p "Enter new ports (or 'all'): " NEW_PORTS
+            NEW_PORTS=${NEW_PORTS// /}
+            [[ -z "$NEW_PORTS" ]] && return
+            ports="$NEW_PORTS"
+            ;;
+        2)
+            read -p "Enter port(s) to add (comma-separated): " ADD_PORTS
+            ADD_PORTS=${ADD_PORTS// /}
+            [[ -z "$ADD_PORTS" ]] && return
+            if [[ "$ports" == "all" ]]; then
+                ports="$ADD_PORTS"
+            else
+                ports="${ports},${ADD_PORTS}"
+            fi
+            ;;
+        3)
+            if [[ "$ports" == "all" ]]; then
+                echo -e "${YELLOW}[!] Tunnel is currently set to 'all'. Use option 1 to set specific ports.${RESET}"
+                return
+            fi
+            read -p "Enter port(s) to remove (comma-separated): " REM_PORTS
+            REM_PORTS=${REM_PORTS// /}
+            IFS=',' read -ra CUR_ARR <<< "$ports"
+            IFS=',' read -ra REM_ARR <<< "$REM_PORTS"
+            local updated=()
+            for cp in "${CUR_ARR[@]}"; do
+                local remove=0
+                for rp in "${REM_ARR[@]}"; do
+                    [[ "$cp" == "$rp" ]] && remove=1
+                done
+                [[ "$remove" == "0" ]] && updated+=("$cp")
+            done
+            if [[ ${#updated[@]} -eq 0 ]]; then
+                ports="all"
+            else
+                ports=$(IFS=','; echo "${updated[*]}")
+            fi
+            ;;
+        4)
+            read -p "Enter new SSH port [current: $ssh_port]: " NEW_SSH
+            [[ -n "$NEW_SSH" ]] && ssh_port="$NEW_SSH"
+            ;;
+        *)
+            echo -e "${RED}[!] Invalid option.${RESET}"
+            return
+            ;;
+    esac
 
-DEFAULT_IP=$(ip -4 route get 1.1.1.1 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="src") {print $(i+1); exit}}')
+    local TMP_FILE=$(mktemp)
+    while IFS='|' read -r c_id c_loc c_ir c_fo c_ports c_ssh c_mode; do
+        [[ -z "$c_id" ]] && continue
+        c_mode=${c_mode:-masquerade}
+        if [[ "$c_id" == "$TARGET_ID" ]]; then
+            echo "${c_id}|${c_loc}|${c_ir}|${c_fo}|${ports}|${ssh_port}|${c_mode}" >> "$TMP_FILE"
+        else
+            echo "${c_id}|${c_loc}|${c_ir}|${c_fo}|${c_ports}|${c_ssh}|${c_mode}" >> "$TMP_FILE"
+        fi
+    done < "$CONFIG_FILE"
+    mv "$TMP_FILE" "$CONFIG_FILE"
 
-if [[ "$LOCATION" == "1" ]]; then
-  read -r -p "Enter IRAN server IP [Default: ${DEFAULT_IP}]: " IP_IRAN
-  IP_IRAN="${IP_IRAN:-$DEFAULT_IP}"
-  read -r -p "Enter FOREIGN server IP: " IP_FOREIGN
-else
-  read -r -p "Enter IRAN server IP: " IP_IRAN
-  read -r -p "Enter FOREIGN server IP [Default: ${DEFAULT_IP}]: " IP_FOREIGN
-  IP_FOREIGN="${IP_FOREIGN:-$DEFAULT_IP}"
-fi
+    rebuild_nat
+    echo -e "${GREEN}[+] Ports updated for neco-${TARGET_ID} -> ${ports}${RESET}"
+}
 
-if [[ -z "$IP_IRAN" || -z "$IP_FOREIGN" ]]; then
-  echo -e "${RED}[!] Server IPs cannot be empty.${RESET}"
-  exit 1
-fi
+edit_forward_mode() {
+    list_tunnels || return
+    read -p "Enter Tunnel ID to edit Forward Mode (or 'all' for all tunnels): " TARGET_ID
 
-PORTS=""
-if [[ "$LOCATION" == "1" ]]; then
-  echo -e "${YELLOW}Format: 443,8443,2000:3000 or mapped 9091>443${RESET}"
-  read -r -p "Enter ports to forward: " PORTS
-  PORTS="${PORTS// /}"
-  PORTS="${PORTS//-/:}"
-  if [[ -z "$PORTS" ]]; then
-    echo -e "${RED}[!] Ports cannot be empty for IRAN server.${RESET}"
-    exit 1
-  fi
-fi
+    if [[ "$TARGET_ID" != "all" ]] && ! grep -q "^${TARGET_ID}|" "$CONFIG_FILE"; then
+        echo -e "${RED}[!] Tunnel ID $TARGET_ID not found.${RESET}"
+        return
+    fi
 
-echo ""
-echo "Select Forwarding Mode (must match on BOTH servers):"
-echo "1 - Standard Mode (MASQUERADE)"
-echo "2 - Real-IP Mode (for 3x-ui IP Limit)"
-read -r -p "Enter 1 or 2 [Default: 1]: " MODE_IN
-REAL_IP="0"
-[[ "$MODE_IN" == "2" ]] && REAL_IP="1"
+    echo "Select new Forward Mode:"
+    echo "1 - Masquerade (Default)"
+    echo "2 - Real IP"
+    read -p "Enter 1 or 2: " M_OPT
 
-cat <<EOF > "$CONF_FILE"
-LOCATION="$LOCATION"
-IP_IRAN="$IP_IRAN"
-IP_FOREIGN="$IP_FOREIGN"
-PORTS="$PORTS"
-LANES="$LANES"
-REAL_IP="$REAL_IP"
-EOF
+    local NEW_MODE=""
+    if [[ "$M_OPT" == "1" ]]; then
+        NEW_MODE="masquerade"
+    elif [[ "$M_OPT" == "2" ]]; then
+        NEW_MODE="realip"
+    else
+        echo -e "${RED}[!] Invalid selection.${RESET}"
+        return
+    fi
 
-echo -e "${YELLOW}[*] Setting up 4-channel GRE tunnel...${RESET}"
-apply_tunnel
-install_service
+    local TMP_FILE=$(mktemp)
+    while IFS='|' read -r c_id c_loc c_ir c_fo c_ports c_ssh c_mode; do
+        [[ -z "$c_id" ]] && continue
+        c_mode=${c_mode:-masquerade}
+        if [[ "$TARGET_ID" == "all" || "$c_id" == "$TARGET_ID" ]]; then
+            echo "${c_id}|${c_loc}|${c_ir}|${c_fo}|${c_ports}|${c_ssh}|${NEW_MODE}" >> "$TMP_FILE"
+        else
+            echo "${c_id}|${c_loc}|${c_ir}|${c_fo}|${c_ports}|${c_ssh}|${c_mode}" >> "$TMP_FILE"
+        fi
+    done < "$CONFIG_FILE"
+    mv "$TMP_FILE" "$CONFIG_FILE"
 
-MODE_TXT="Standard (MASQUERADE)"
-[[ "$REAL_IP" == "1" ]] && MODE_TXT="Real-IP (3x-ui IP Limit)"
-echo -e "${GREEN}[+] Done [${MODE_TXT}]! Checking 4 channels status:${RESET}"
-for i in 1 2 3 4; do
-  if [[ "$LOCATION" == "1" ]]; then
-    TARGET="10.10.${i}.1"
-  else
-    TARGET="10.10.${i}.2"
-  fi
-  if ping -I "neco-gre${i}" -c 1 -W 1 "$TARGET" >/dev/null 2>&1; then
-    echo -e "  neco-gre${i} <-> ${TARGET} : ${GREEN}UP${RESET}"
-  else
-    echo -e "  neco-gre${i} <-> ${TARGET} : ${YELLOW}Waiting for peer server${RESET}"
-  fi
+    if [[ "$TARGET_ID" == "all" ]]; then
+        apply_all_tunnels
+    else
+        local line=$(grep "^${TARGET_ID}|" "$CONFIG_FILE")
+        IFS='|' read -r id loc ip_ir ip_fo ports ssh_port fwd_mode <<< "$line"
+        apply_single_tunnel "$id" "$loc" "$ip_ir" "$ip_fo" "$fwd_mode"
+        rebuild_nat
+    fi
+
+    echo -e "${GREEN}[+] Forward mode updated to '${NEW_MODE}'.${RESET}"
+}
+
+bulk_update() {
+    list_tunnels || return
+    echo -e "${YELLOW}--- Bulk Update ---${RESET}"
+    echo "1 - Bulk Update IRAN IP (for all tunnels at once)"
+    echo "2 - Bulk Update FOREIGN IPs (step through all tunnels)"
+    echo "3 - Bulk Update Forward Mode (Masquerade / Real IP for all)"
+    echo "4 - Bulk Re-apply / Reload all tunnels now"
+    read -p "Select option: " B_OPT
+
+    case "$B_OPT" in
+        1)
+            read -p "Enter NEW IRAN server IP for all tunnels: " NEW_IRAN_IP
+            [[ -z "$NEW_IRAN_IP" ]] && return
+            local TMP_FILE=$(mktemp)
+            while IFS='|' read -r id loc ip_ir ip_fo ports ssh_port fwd_mode; do
+                [[ -z "$id" ]] && continue
+                fwd_mode=${fwd_mode:-masquerade}
+                echo "${id}|${loc}|${NEW_IRAN_IP}|${ip_fo}|${ports}|${ssh_port}|${fwd_mode}" >> "$TMP_FILE"
+            done < "$CONFIG_FILE"
+            mv "$TMP_FILE" "$CONFIG_FILE"
+            apply_all_tunnels
+            ;;
+        2)
+            local TMP_FILE=$(mktemp)
+            while IFS='|' read -r id loc ip_ir ip_fo ports ssh_port fwd_mode; do
+                [[ -z "$id" ]] && continue
+                fwd_mode=${fwd_mode:-masquerade}
+                read -p "Tunnel neco-${id} [Current FOREIGN IP: ${ip_fo}] -> New IP (Enter to keep): " NEW_FO_IP
+                NEW_FO_IP=${NEW_FO_IP:-$ip_fo}
+                echo "${id}|${loc}|${ip_ir}|${NEW_FO_IP}|${ports}|${ssh_port}|${fwd_mode}" >> "$TMP_FILE"
+            done < "$CONFIG_FILE"
+            mv "$TMP_FILE" "$CONFIG_FILE"
+            apply_all_tunnels
+            ;;
+        3)
+            echo "Select Forward Mode for all tunnels:"
+            echo "1 - Masquerade (Default)"
+            echo "2 - Real IP"
+            read -p "Enter 1 or 2: " BM_OPT
+            local NEW_MODE=""
+            [[ "$BM_OPT" == "1" ]] && NEW_MODE="masquerade"
+            [[ "$BM_OPT" == "2" ]] && NEW_MODE="realip"
+            [[ -z "$NEW_MODE" ]] && { echo -e "${RED}[!] Invalid option.${RESET}"; return; }
+
+            local TMP_FILE=$(mktemp)
+            while IFS='|' read -r id loc ip_ir ip_fo ports ssh_port fwd_mode; do
+                [[ -z "$id" ]] && continue
+                echo "${id}|${loc}|${ip_ir}|${ip_fo}|${ports}|${ssh_port}|${NEW_MODE}" >> "$TMP_FILE"
+            done < "$CONFIG_FILE"
+            mv "$TMP_FILE" "$CONFIG_FILE"
+            apply_all_tunnels
+            ;;
+        4)
+            apply_all_tunnels
+            ;;
+        *)
+            echo -e "${RED}[!] Invalid option.${RESET}"
+            ;;
+    esac
+}
+
+delete_tunnel() {
+    list_tunnels || return
+    read -p "Enter Tunnel ID to delete (or 'all' to delete all): " DEL_ID
+    if [[ "$DEL_ID" == "all" ]]; then
+        while IFS='|' read -r id loc ip_ir ip_fo ports ssh_port fwd_mode; do
+            [[ -z "$id" ]] && continue
+            local octet=$(get_subnet_octet "$id")
+            local TABLE_ID=$((100 + id))
+            sudo ip tunnel del "neco-${id}" 2>/dev/null
+            sudo ip rule del from "132.168.${octet}.1" table "$TABLE_ID" 2>/dev/null
+            sudo ip route flush table "$TABLE_ID" 2>/dev/null
+        done < "$CONFIG_FILE"
+        > "$CONFIG_FILE"
+        rebuild_nat
+        echo -e "${GREEN}[+] All neco tunnels removed.${RESET}"
+    else
+        if ! grep -q "^${DEL_ID}|" "$CONFIG_FILE"; then
+            echo -e "${RED}[!] Tunnel ID $DEL_ID not found.${RESET}"
+            return
+        fi
+        local octet=$(get_subnet_octet "$DEL_ID")
+        local TABLE_ID=$((100 + DEL_ID))
+        sudo ip tunnel del "neco-${DEL_ID}" 2>/dev/null
+        sudo ip rule del from "132.168.${octet}.1" table "$TABLE_ID" 2>/dev/null
+        sudo ip route flush table "$TABLE_ID" 2>/dev/null
+        grep -v "^${DEL_ID}|" "$CONFIG_FILE" > "${CONFIG_FILE}.tmp"
+        mv "${CONFIG_FILE}.tmp" "$CONFIG_FILE"
+        rebuild_nat
+        echo -e "${GREEN}[+] Tunnel neco-${DEL_ID} deleted.${RESET}"
+    fi
+}
+
+while true; do
+    show_banner
+    echo "1 - Add New Tunnel (IRAN / FOREIGN)"
+    echo "2 - Edit Tunnel Ports"
+    echo "3 - Edit Forward Mode (Masquerade / Real IP)"
+    echo "4 - Bulk Update (IPs / Forward Mode / Reload All)"
+    echo "5 - List Tunnels"
+    echo "6 - Delete Tunnel"
+    echo "0 - Exit"
+    read -p "Select an option: " CHOICE
+
+    case "$CHOICE" in
+        1) add_tunnel ;;
+        2) edit_ports ;;
+        3) edit_forward_mode ;;
+        4) bulk_update ;;
+        5) list_tunnels ;;
+        6) delete_tunnel ;;
+        0) exit 0 ;;
+        *) echo -e "${RED}[!] Invalid selection.${RESET}" ;;
+    esac
+    echo ""
 done
-# END OF NECO-GRE
