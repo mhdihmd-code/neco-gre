@@ -23,17 +23,6 @@ show_banner() {
     echo -e "${RESET}"
 }
 
-get_next_id() {
-    local max_id=0
-    while IFS='|' read -r id loc ip_ir ip_fo ports ssh_port fwd_mode; do
-        [[ -z "$id" ]] && continue
-        if (( id > max_id )); then
-            max_id=$id
-        fi
-    done < "$CONFIG_FILE"
-    echo $((max_id + 1))
-}
-
 get_subnet_octet() {
     local id=$1
     echo $((29 + id))
@@ -112,7 +101,7 @@ apply_single_tunnel() {
     local octet=$(get_subnet_octet "$id")
     local IRAN_TUN_IP="132.168.${octet}.2"
     local FOREIGN_TUN_IP="132.168.${octet}.1"
-    local TABLE_ID=$((100 + id))
+    local TABLE_ID=$((1000 + id))
 
     sudo ip tunnel del "$TUN_NAME" 2>/dev/null
     sudo ip rule del from "$FOREIGN_TUN_IP" table "$TABLE_ID" 2>/dev/null
@@ -182,8 +171,27 @@ EOF
 }
 
 add_tunnel() {
-    local next_id=$(get_next_id)
-    echo -e "${YELLOW}--- Add New Tunnel (ID: $next_id | Interface: neco-$next_id) ---${RESET}"
+    echo -e "${YELLOW}--- Add New Tunnel ---${RESET}"
+    if [[ -s "$CONFIG_FILE" ]]; then
+        echo -n "Existing Tunnel IDs: "
+        awk -F'|' 'NF{printf "%s ", $1}' "$CONFIG_FILE"
+        echo ""
+    fi
+
+    read -p "Enter Tunnel ID (1-224): " TUN_ID
+    if ! [[ "$TUN_ID" =~ ^[1-9][0-9]*$ ]] || (( TUN_ID > 224 )); then
+        echo -e "${RED}[!] Invalid Tunnel ID. Please enter a number between 1 and 224.${RESET}"
+        return
+    fi
+
+    if grep -q "^${TUN_ID}|" "$CONFIG_FILE"; then
+        echo -e "${RED}[!] Tunnel ID ${TUN_ID} already exists. Choose a different ID or delete it first.${RESET}"
+        return
+    fi
+
+    local octet=$(get_subnet_octet "$TUN_ID")
+    echo -e "${CYAN}[*] Interface: neco-${TUN_ID} | Subnet: 132.168.${octet}.0/30${RESET}"
+
     echo "Select server location:"
     echo "1 - IRAN"
     echo "2 - FOREIGN"
@@ -219,11 +227,11 @@ add_tunnel() {
         fi
     fi
 
-    echo "${next_id}|${LOCATION}|${IP_IRAN}|${IP_FOREIGN}|${PORTS}|${SSH_PORT}|${FWD_MODE}" >> "$CONFIG_FILE"
-    apply_single_tunnel "$next_id" "$LOCATION" "$IP_IRAN" "$IP_FOREIGN" "$FWD_MODE"
+    echo "${TUN_ID}|${LOCATION}|${IP_IRAN}|${IP_FOREIGN}|${PORTS}|${SSH_PORT}|${FWD_MODE}" >> "$CONFIG_FILE"
+    apply_single_tunnel "$TUN_ID" "$LOCATION" "$IP_IRAN" "$IP_FOREIGN" "$FWD_MODE"
     rebuild_nat
     setup_persistence
-    echo -e "${GREEN}[+] Tunnel neco-${next_id} created and active (Mode: ${FWD_MODE} | Auto-Start on Reboot: Enabled).${RESET}"
+    echo -e "${GREEN}[+] Tunnel neco-${TUN_ID} created and active (Mode: ${FWD_MODE} | Auto-Start on Reboot: Enabled).${RESET}"
 }
 
 list_tunnels() {
@@ -452,7 +460,7 @@ delete_tunnel() {
         while IFS='|' read -r id loc ip_ir ip_fo ports ssh_port fwd_mode; do
             [[ -z "$id" ]] && continue
             local octet=$(get_subnet_octet "$id")
-            local TABLE_ID=$((100 + id))
+            local TABLE_ID=$((1000 + id))
             sudo ip tunnel del "neco-${id}" 2>/dev/null
             sudo ip rule del from "132.168.${octet}.1" table "$TABLE_ID" 2>/dev/null
             sudo ip route flush table "$TABLE_ID" 2>/dev/null
@@ -466,7 +474,7 @@ delete_tunnel() {
             return
         fi
         local octet=$(get_subnet_octet "$DEL_ID")
-        local TABLE_ID=$((100 + DEL_ID))
+        local TABLE_ID=$((1000 + DEL_ID))
         sudo ip tunnel del "neco-${DEL_ID}" 2>/dev/null
         sudo ip rule del from "132.168.${octet}.1" table "$TABLE_ID" 2>/dev/null
         sudo ip route flush table "$TABLE_ID" 2>/dev/null
