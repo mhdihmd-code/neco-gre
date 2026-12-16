@@ -52,6 +52,7 @@ cat << 'RELAY_EOF' > /tmp/neco-relay.c
 
 static volatile sig_atomic_t running = 1, dump_flag = 0;
 static uint64_t st_fou_rx = 0, st_wire_tx = 0, st_wire_rx = 0, st_wire_ok = 0, st_fou_tx = 0;
+static int last_tx_err = 0;
 static void on_sig(int s) { (void)s; running = 0; }
 static void on_usr1(int s) { (void)s; dump_flag = 1; }
 
@@ -59,10 +60,10 @@ static void write_stats(uint8_t id) {
     char p[64]; snprintf(p, sizeof(p), "/run/neco-relay-%u.stats", id);
     FILE *f = fopen(p, "w");
     if (f) {
-        fprintf(f, "fou_rx=%llu wire_tx=%llu wire_rx=%llu wire_valid=%llu fou_tx=%llu\n",
+        fprintf(f, "fou_rx=%llu wire_tx=%llu wire_rx=%llu wire_valid=%llu fou_tx=%llu err=%d\n",
                 (unsigned long long)st_fou_rx, (unsigned long long)st_wire_tx,
                 (unsigned long long)st_wire_rx, (unsigned long long)st_wire_ok,
-                (unsigned long long)st_fou_tx);
+                (unsigned long long)st_fou_tx, last_tx_err);
         fclose(f);
     }
 }
@@ -177,7 +178,14 @@ static void send_pkt(int wsock, int mode, uint8_t id, uint16_t *iseq, const stru
         memcpy(pkt+4, &iv, 2); memcpy(pkt+6, &sv, 2);
         uint16_t cs = csum16(pkt, 8 + tw); memcpy(pkt+2, &cs, 2);
     }
-    if (sendto(wsock, pkt, pfx + tw, 0, (const struct sockaddr *)rem, sizeof(*rem)) > 0) st_wire_tx++;
+    ssize_t s = sendto(wsock, pkt, pfx + tw, 0, (const struct sockaddr *)rem, sizeof(*rem));
+    if (s > 0) {
+        st_wire_tx++;
+    } else if (last_tx_err == 0) {
+        last_tx_err = errno;
+        fprintf(stderr, "[!] sendto failed on neco-%u: %s (errno=%d)\n", id, strerror(errno), errno);
+        fflush(stderr);
+    }
 }
 
 int main(int argc, char **argv) {
@@ -207,7 +215,10 @@ int main(int argc, char **argv) {
     setsockopt(wsock, SOL_SOCKET, SO_SNDBUF, &sb, sizeof(sb));
     if (mode == 3) { wb.sin_port = htons(53); rem.sin_port = htons(53); }
     else if (mode == 4) { uint16_t up = 17500 + id; wb.sin_port = htons(up); rem.sin_port = htons(up); }
-    if (bind(wsock, (struct sockaddr *)&wb, sizeof(wb)) < 0) { perror("bind wire"); return 1; }
+    if (bind(wsock, (struct sockaddr *)&wb, sizeof(wb)) < 0) {
+        wb.sin_addr.s_addr = htonl(INADDR_ANY);
+        if (bind(wsock, (struct sockaddr *)&wb, sizeof(wb)) < 0) { perror("bind wire"); return 1; }
+    }
 
     printf("[OK] neco-relay active on neco-%u (mode=%s, bind=%s, peer=%s, fec=%d)\n", id, argv[2], argv[3], argv[4], fec);
     fflush(stdout); write_stats(id);
@@ -304,8 +315,8 @@ mkdir -p "$CONFIG_DIR"
 touch "$CONFIG_FILE"
 
 show_banner() {
-    local total_tuns=0 active_tuns=0
-    while IFS='|' read -r id _; do
+    local total_tuns=0 active_tuns=0 id rest
+    while IFS='|' read -r id rest; do
         [[ -z "$id" ]] && continue
         total_tuns=$((total_tuns + 1))
         ip link show "neco-${id}" >/dev/null 2>&1 && active_tuns=$((active_tuns + 1))
@@ -330,7 +341,11 @@ section_header() {
     echo -e "${DIM}  ────────────────────────────────────────────────${RESET}"
 }
 
-get_subnet_octet() { echo $((29 + $1)); }
+get_subnet_octet() {
+    local tid="$1"
+    [[ "$tid" =~ ^[0-9]+$ ]] || tid=1
+    echo $((29 + tid))
+}
 
 get_bind_ip_for() {
     local d
@@ -364,8 +379,18 @@ delete_rules_by_tag() {
     done
 }
 
+flush_peer_conntrack() {
+    local ip1="$1" ip2="$2"
+    if command -v conntrack >/dev/null 2>&1; then
+        [[ -n "$ip1" ]] && { conntrack -D -s "$ip1" >/dev/null 2>&1 || true; conntrack -D -d "$ip1" >/dev/null 2>&1 || true; }
+        [[ -n "$ip2" ]] && { conntrack -D -s "$ip2" >/dev/null 2>&1 || true; conntrack -D -d "$ip2" >/dev/null 2>&1 || true; }
+        conntrack -D -p gre >/dev/null 2>&1 || true
+    fi
+}
+
 stop_tunnel_runtime() {
-    local id=$1
+    local id="$1"
+    [[ -z "$id" ]] && return 0
     local TUN_NAME="neco-${id}"
     local octet=$(get_subnet_octet "$id")
     local FOREIGN_TUN_IP="132.168.${octet}.1"
@@ -399,6 +424,7 @@ rebuild_nat() {
     delete_rules_by_tag "neco-nat-"
 
     local has_iran=0 has_masq=0
+    local id loc ip_ir ip_fo ports ssh_port fwd_mode disguise fec enc_pass
 
     # Pass 1: Protect ALL tunnel transport packets FIRST
     while IFS='|' read -r id loc ip_ir ip_fo ports ssh_port fwd_mode disguise fec enc_pass; do
@@ -407,7 +433,7 @@ rebuild_nat() {
         if [[ "$loc" == "1" ]]; then
             has_iran=1
             if [[ "$disguise" == "none" ]]; then
-                iptables -t nat -I PREROUTING 1 -s "$ip_fo" -p 47 -m comment --comment "neco-nat-bypass-${id}" -j RETURN
+                iptables -t nat -I PREROUTING 1 -s "$ip_fo" -p gre -m comment --comment "neco-nat-bypass-${id}" -j RETURN
             elif [[ "$disguise" == "icmp-request" || "$disguise" == "icmp-reply" ]]; then
                 iptables -t nat -I PREROUTING 1 -s "$ip_fo" -p icmp -m comment --comment "neco-nat-bypass-${id}" -j RETURN
             elif [[ "$disguise" == "dns" ]]; then
@@ -420,7 +446,7 @@ rebuild_nat() {
 
     # Pass 2: Protect ALL SSH ports with RETURN
     if [[ "$has_iran" == "1" ]]; then
-        local all_ssh_ports=()
+        local all_ssh_ports=() sp
         while IFS='|' read -r id loc ip_ir ip_fo ports ssh_port fwd_mode disguise fec enc_pass; do
             [[ -z "$id" || "$loc" != "1" ]] && continue
             while read -r sp; do
@@ -441,6 +467,7 @@ rebuild_nat() {
             [[ "$fwd_mode" == "masquerade" ]] && has_masq=1
             if [[ "$ports" != "all" && -n "$ports" ]]; then
                 local FOREIGN_TUN_IP="132.168.$(get_subnet_octet "$id").1"
+                local PORT_ARR p
                 IFS=',' read -ra PORT_ARR <<< "${ports// /}"
                 for p in "${PORT_ARR[@]}"; do
                     [[ -z "$p" ]] && continue
@@ -475,16 +502,22 @@ rebuild_nat() {
 }
 
 apply_single_tunnel() {
-    local id=$1 loc=$2 IP_IRAN=$3 IP_FOREIGN=$4 fwd_mode=${5:-masquerade} disguise=${6:-none} fec=${7:-off} enc_pass=${8:-off}
+    local id="$1" loc="$2" IP_IRAN="$3" IP_FOREIGN="$4" fwd_mode="${5:-masquerade}" disguise="${6:-none}" fec="${7:-off}" enc_pass="${8:-off}"
+    if ! [[ "$id" =~ ^[0-9]+$ ]]; then
+        echo -e "${RED}  ✗ Invalid Tunnel ID: '$id'${RESET}"
+        return 1
+    fi
+
     local TUN_NAME="neco-${id}" octet=$(get_subnet_octet "$id")
     local IRAN_TUN_IP="132.168.${octet}.2" FOREIGN_TUN_IP="132.168.${octet}.1"
     local TABLE_ID=$((1000 + id)) FOU_PORT=$((15500 + id)) RELAY_PORT=$((16500 + id)) GRE_KEY=$((1000 + id))
     local TAG="neco-tun-${id}"
 
     stop_tunnel_runtime "$id"
+    flush_peer_conntrack "$IP_IRAN" "$IP_FOREIGN"
 
     if [[ "$disguise" == "none" ]]; then
-        local duplicate_plain=0
+        local duplicate_plain=0 o_id o_loc o_ir o_fo o_dis _
         while IFS='|' read -r o_id o_loc o_ir o_fo _ _ _ o_dis _ _; do
             [[ -z "$o_id" || "$o_id" == "$id" ]] && continue
             if [[ "${o_dis:-none}" == "none" && "$o_ir" == "$IP_IRAN" && "$o_fo" == "$IP_FOREIGN" ]]; then
@@ -508,8 +541,15 @@ apply_single_tunnel() {
             sudo ip tunnel add "$TUN_NAME" mode gre local "$IP_FOREIGN" remote "$IP_IRAN" $key_opt ttl 255
             sudo ip link set "$TUN_NAME" up
             sudo ip addr add "${FOREIGN_TUN_IP}/30" dev "$TUN_NAME"
-            sudo iptables -A INPUT --proto icmp -m comment --comment "$TAG" -j DROP
+            sudo iptables -A INPUT ! -i neco-+ --proto icmp -m comment --comment "$TAG" -j DROP
         fi
+
+        sysctl -w net.ipv4.conf.all.rp_filter=0 >/dev/null
+        sysctl -w "net.ipv4.conf.${TUN_NAME}.rp_filter=0" >/dev/null
+        iptables -I INPUT 1 -s "$IP_FOREIGN" -p gre -m comment --comment "$TAG" -j ACCEPT 2>/dev/null || true
+        iptables -I INPUT 1 -s "$IP_IRAN" -p gre -m comment --comment "$TAG" -j ACCEPT 2>/dev/null || true
+        iptables -I FORWARD 1 -i "$TUN_NAME" -m comment --comment "$TAG" -j ACCEPT
+        iptables -I FORWARD 1 -o "$TUN_NAME" -m comment --comment "$TAG" -j ACCEPT
     else
         modprobe fou 2>/dev/null || true
         modprobe ip_gre 2>/dev/null || true
@@ -531,7 +571,7 @@ apply_single_tunnel() {
         fi
 
         sysctl -w "net.ipv6.conf.${TUN_NAME}.disable_ipv6=1" >/dev/null 2>&1 || true
-        ip link set "$TUN_NAME" mtu 1350 up
+        ip link set "$TUN_NAME" mtu 1360 txqueuelen 1000 up
         ip addr add "${LOCAL_TUN_IP}/30" dev "$TUN_NAME"
 
         sysctl -w net.ipv4.icmp_echo_ignore_all=0 >/dev/null
@@ -543,28 +583,21 @@ apply_single_tunnel() {
         iptables -I FORWARD 1 -i "$TUN_NAME" -m comment --comment "$TAG" -j ACCEPT
         iptables -I FORWARD 1 -o "$TUN_NAME" -m comment --comment "$TAG" -j ACCEPT
 
-        if [[ "$disguise" == "icmp-request" || "$disguise" == "icmp-reply" ]]; then
-            iptables -t raw -I PREROUTING 1 -s "$REMOTE_PUB" -p icmp -m comment --comment "$TAG" -j CT --notrack 2>/dev/null || \
-                iptables -t raw -I PREROUTING 1 -s "$REMOTE_PUB" -p icmp -m comment --comment "$TAG" -j NOTRACK 2>/dev/null || true
-            iptables -t raw -I OUTPUT 1 -d "$REMOTE_PUB" -p icmp -m comment --comment "$TAG" -j CT --notrack 2>/dev/null || \
-                iptables -t raw -I OUTPUT 1 -d "$REMOTE_PUB" -p icmp -m comment --comment "$TAG" -j NOTRACK 2>/dev/null || true
-            command -v conntrack >/dev/null 2>&1 && conntrack -D -s "$REMOTE_PUB" -p icmp >/dev/null 2>&1 || true
+        if [[ "$disguise" == "icmp-request" ]]; then
             iptables -I INPUT 1 -s "$REMOTE_PUB" -p icmp -m comment --comment "$TAG" -j ACCEPT
-            [[ "$disguise" == "icmp-request" ]] && iptables -I OUTPUT 1 -d "$REMOTE_PUB" -p icmp --icmp-type echo-reply -m comment --comment "$TAG" -j DROP
-            [[ "$disguise" == "icmp-reply" ]] && iptables -I OUTPUT 1 -d "$REMOTE_PUB" -p icmp --icmp-type echo-request -m comment --comment "$TAG" -j DROP
+            iptables -I OUTPUT 1 -d "$REMOTE_PUB" -p icmp --icmp-type echo-reply -m comment --comment "$TAG" -j DROP
+            iptables -I OUTPUT 1 -d "$REMOTE_PUB" -p icmp --icmp-type echo-request -m comment --comment "$TAG" -j ACCEPT
+        elif [[ "$disguise" == "icmp-reply" ]]; then
+            iptables -I INPUT 1 -s "$REMOTE_PUB" -p icmp -m comment --comment "$TAG" -j ACCEPT
+            iptables -I OUTPUT 1 -d "$REMOTE_PUB" -p icmp --icmp-type echo-request -m comment --comment "$TAG" -j DROP
+            iptables -I OUTPUT 1 -d "$REMOTE_PUB" -p icmp --icmp-type echo-reply -m comment --comment "$TAG" -j ACCEPT
         elif [[ "$disguise" == "dns" ]]; then
-            iptables -t raw -I PREROUTING 1 -s "$REMOTE_PUB" -p udp --dport 53 -m comment --comment "$TAG" -j CT --notrack 2>/dev/null || \
-                iptables -t raw -I PREROUTING 1 -s "$REMOTE_PUB" -p udp --dport 53 -m comment --comment "$TAG" -j NOTRACK 2>/dev/null || true
-            iptables -t raw -I OUTPUT 1 -d "$REMOTE_PUB" -p udp --dport 53 -m comment --comment "$TAG" -j CT --notrack 2>/dev/null || \
-                iptables -t raw -I OUTPUT 1 -d "$REMOTE_PUB" -p udp --dport 53 -m comment --comment "$TAG" -j NOTRACK 2>/dev/null || true
             iptables -I INPUT 1 -s "$REMOTE_PUB" -p udp --dport 53 -m comment --comment "$TAG" -j ACCEPT
+            iptables -I OUTPUT 1 -d "$REMOTE_PUB" -p udp --dport 53 -m comment --comment "$TAG" -j ACCEPT
         elif [[ "$disguise" == "udp" ]]; then
             local uport=$((17500 + id))
-            iptables -t raw -I PREROUTING 1 -s "$REMOTE_PUB" -p udp --dport "$uport" -m comment --comment "$TAG" -j CT --notrack 2>/dev/null || \
-                iptables -t raw -I PREROUTING 1 -s "$REMOTE_PUB" -p udp --dport "$uport" -m comment --comment "$TAG" -j NOTRACK 2>/dev/null || true
-            iptables -t raw -I OUTPUT 1 -d "$REMOTE_PUB" -p udp --dport "$uport" -m comment --comment "$TAG" -j CT --notrack 2>/dev/null || \
-                iptables -t raw -I OUTPUT 1 -d "$REMOTE_PUB" -p udp --dport "$uport" -m comment --comment "$TAG" -j NOTRACK 2>/dev/null || true
             iptables -I INPUT 1 -s "$REMOTE_PUB" -p udp --dport "$uport" -m comment --comment "$TAG" -j ACCEPT
+            iptables -I OUTPUT 1 -d "$REMOTE_PUB" -p udp --dport "$uport" -m comment --comment "$TAG" -j ACCEPT
         fi
 
         local fec_flag=0; [[ "$fec" == "on" ]] && fec_flag=1
@@ -600,6 +633,7 @@ list_tunnels() {
         return 1
     fi
 
+    local id loc ip_ir ip_fo ports ssh_port fwd_mode disguise fec enc_pass
     while IFS='|' read -r id loc ip_ir ip_fo ports ssh_port fwd_mode disguise fec enc_pass; do
         [[ -z "$id" ]] && continue
         local octet=$(get_subnet_octet "$id")
@@ -639,6 +673,7 @@ test_tunnel_health() {
     grep -q "^${TEST_ID}|" "$CONFIG_FILE" || { echo -e "${RED}  ✗ Tunnel ID $TEST_ID not found.${RESET}"; return; }
 
     local line=$(grep "^${TEST_ID}|" "$CONFIG_FILE")
+    local id loc ip_ir ip_fo ports ssh_port fwd_mode disguise fec enc_pass
     IFS='|' read -r id loc ip_ir ip_fo ports ssh_port fwd_mode disguise fec enc_pass <<< "$line"
     fwd_mode=${fwd_mode:-masquerade}; disguise=${disguise:-none}; fec=${fec:-off}; enc_pass=${enc_pass:-off}
     local octet=$(get_subnet_octet "$id")
@@ -653,6 +688,7 @@ test_tunnel_health() {
     fi
     if [[ "$need_start" == "1" ]]; then
         echo -e "${YELLOW}  [*] Tunnel neco-${id} was stopped. Starting now...${RESET}"
+        rebuild_nat
         apply_single_tunnel "$id" "$loc" "$ip_ir" "$ip_fo" "$fwd_mode" "$disguise" "$fec" "$enc_pass"
         rebuild_nat
     fi
@@ -695,12 +731,40 @@ test_tunnel_health() {
 }
 
 apply_all_tunnels() {
+    local id loc ip_ir ip_fo ports ssh_port fwd_mode disguise fec enc_pass
+    rebuild_nat
     while IFS='|' read -r id loc ip_ir ip_fo ports ssh_port fwd_mode disguise fec enc_pass; do
         [[ -z "$id" ]] && continue
         apply_single_tunnel "$id" "$loc" "$ip_ir" "$ip_fo" "${fwd_mode:-masquerade}" "${disguise:-none}" "${fec:-off}" "${enc_pass:-off}"
     done < "$CONFIG_FILE"
     rebuild_nat
-    echo -e "${GREEN}  ✓ All tunnels applied successfully.${RESET}"
+    echo -e "${GREEN}  ✓ All tunnels & services applied successfully.${RESET}"
+}
+
+restart_all_services() {
+    section_header "Restart All Tunnels & Services" "ری‌استارت کامل تمام تانل‌ها، سرویس‌ها و قوانین شبکه"
+    if [[ ! -s "$CONFIG_FILE" ]]; then
+        echo -e "${YELLOW}  [!] No tunnels configured to restart.${RESET}"
+        return
+    fi
+
+    echo -e "${CYAN}  [*] Stopping active tunnel runtimes...${RESET}"
+    local id rest
+    while IFS='|' read -r id rest; do
+        [[ -z "$id" ]] && continue
+        stop_tunnel_runtime "$id"
+    done < "$CONFIG_FILE"
+
+    echo -e "${CYAN}  [*] Re-initializing all tunnels, relay engines & NAT...${RESET}"
+    apply_all_tunnels
+
+    if command -v systemctl >/dev/null 2>&1 && [[ -f "$SERVICE_FILE" ]]; then
+        systemctl daemon-reload >/dev/null 2>&1 || true
+        systemctl enable neco-gre.service >/dev/null 2>&1 || true
+    fi
+
+    echo -e "${GREEN}${BOLD}  ✓ All tunnels and services restarted successfully!${RESET}"
+    echo -e "${DIM}    تمام تانل‌ها و سرویس‌ها مجدداً راه‌اندازی شدند${RESET}"
 }
 
 setup_persistence() {
@@ -827,6 +891,7 @@ add_tunnel() {
     fi
 
     echo "${TUN_ID}|${LOCATION}|${IP_IRAN}|${IP_FOREIGN}|${PORTS}|${SSH_PORT}|${FWD_MODE}|${DISGUISE}|${FEC}|${ENC_PASS}" >> "$CONFIG_FILE"
+    rebuild_nat
     apply_single_tunnel "$TUN_ID" "$LOCATION" "$IP_IRAN" "$IP_FOREIGN" "$FWD_MODE" "$DISGUISE" "$FEC" "$ENC_PASS"
     rebuild_nat
     setup_persistence
@@ -842,6 +907,7 @@ edit_ports() {
     grep -q "^${TARGET_ID}|" "$CONFIG_FILE" || { echo -e "${RED}  ✗ Tunnel ID not found.${RESET}"; return; }
 
     local line=$(grep "^${TARGET_ID}|" "$CONFIG_FILE")
+    local id loc ip_ir ip_fo ports ssh_port fwd_mode disguise fec enc_pass
     IFS='|' read -r id loc ip_ir ip_fo ports ssh_port fwd_mode disguise fec enc_pass <<< "$line"
     [[ "$loc" != "1" ]] && { echo -e "${YELLOW}  [!] Port forwarding is only configured on the IRAN server.${RESET}"; return; }
 
@@ -859,14 +925,14 @@ edit_ports() {
     case "$P_OPT" in
         1) read -p "  New ports: " NP; [[ -n "${NP// /}" ]] && ports="${NP// /}" ;;
         2) read -p "  Port to add: " AP; AP=${AP// /}; [[ -n "$AP" ]] && { [[ "$ports" == "all" ]] && ports="$AP" || ports="${ports},${AP}"; } ;;
-        3) read -p "  Port to remove: " RP; RP=${RP// /}; IFS=',' read -ra CA <<< "$ports"; IFS=',' read -ra RA <<< "$RP"; u=()
+        3) read -p "  Port to remove: " RP; RP=${RP// /}; local CA RA u=() c r x; IFS=',' read -ra CA <<< "$ports"; IFS=',' read -ra RA <<< "$RP"
            for c in "${CA[@]}"; do r=0; for x in "${RA[@]}"; do [[ "$c" == "$x" ]] && r=1; done; [[ "$r" == "0" ]] && u+=("$c"); done
            [[ ${#u[@]} -eq 0 ]] && ports="all" || ports=$(IFS=','; echo "${u[*]}") ;;
         4) read -p "  New SSH port: " NS; [[ -n "$NS" ]] && ssh_port="$NS" ;;
         *) return ;;
     esac
 
-    local TMP=$(mktemp)
+    local TMP=$(mktemp) c_id c_loc c_ir c_fo c_p c_s c_m c_d c_f c_e
     while IFS='|' read -r c_id c_loc c_ir c_fo c_p c_s c_m c_d c_f c_e; do
         [[ -z "$c_id" ]] && continue
         [[ "$c_id" == "$TARGET_ID" ]] && echo "${c_id}|${c_loc}|${c_ir}|${c_fo}|${ports}|${ssh_port}|${c_m:-masquerade}|${c_d:-none}|${c_f:-off}|${c_e:-off}" >> "$TMP" \
@@ -890,7 +956,7 @@ edit_forward_mode() {
     read -p "  Select 1 or 2: " M_OPT
     local NM=""; [[ "$M_OPT" == "1" ]] && NM="masquerade"; [[ "$M_OPT" == "2" ]] && NM="realip"; [[ -z "$NM" ]] && return
 
-    local TMP=$(mktemp)
+    local TMP=$(mktemp) c_id c_loc c_ir c_fo c_p c_s c_m c_d c_f c_e
     while IFS='|' read -r c_id c_loc c_ir c_fo c_p c_s c_m c_d c_f c_e; do
         [[ -z "$c_id" ]] && continue
         [[ "$TARGET_ID" == "all" || "$c_id" == "$TARGET_ID" ]] && echo "${c_id}|${c_loc}|${c_ir}|${c_fo}|${c_p}|${c_s}|${NM}|${c_d:-none}|${c_f:-off}|${c_e:-off}" >> "$TMP" \
@@ -900,7 +966,9 @@ edit_forward_mode() {
     if [[ "$TARGET_ID" == "all" ]]; then
         apply_all_tunnels
     else
+        local id loc ir fo p s m d f e
         IFS='|' read -r id loc ir fo p s m d f e <<< "$(grep "^${TARGET_ID}|" "$CONFIG_FILE")"
+        rebuild_nat
         apply_single_tunnel "$id" "$loc" "$ir" "$fo" "$m" "$d" "$f" "$e"
         rebuild_nat
     fi
@@ -929,7 +997,7 @@ edit_disguise_fec_enc() {
     read -p "  Enter Tunnel ID or all: " TARGET_ID
     [[ "$TARGET_ID" != "all" ]] && ! grep -q "^${TARGET_ID}|" "$CONFIG_FILE" && { echo -e "${RED}  ✗ Not found.${RESET}"; return; }
 
-    local TMP=$(mktemp)
+    local TMP=$(mktemp) id loc ir fo p s m d f e
     case "$OPT" in
         1)
             echo -e "   ${CYAN}${BOLD}1${RESET} ▸ ${BOLD}FEC ON${RESET}  ${DIM}• فعال‌سازی جبران پکت‌لاست${RESET}"
@@ -971,6 +1039,7 @@ edit_disguise_fec_enc() {
         apply_all_tunnels
     else
         IFS='|' read -r id loc ir fo p s m d f e <<< "$(grep "^${TARGET_ID}|" "$CONFIG_FILE")"
+        rebuild_nat
         apply_single_tunnel "$id" "$loc" "$ir" "$fo" "$m" "$d" "$f" "$e"
         rebuild_nat
     fi
@@ -989,7 +1058,7 @@ bulk_update() {
     [[ "$TARGET_ID" != "all" ]] && ! grep -q "^${TARGET_ID}|" "$CONFIG_FILE" && { echo -e "${RED}  ✗ Not found.${RESET}"; return; }
     read -p "  Enter NEW IP: " NEW_IP; NEW_IP=${NEW_IP// /}; [[ -z "$NEW_IP" ]] && return
 
-    local TMP=$(mktemp)
+    local TMP=$(mktemp) id loc ir fo p s m d f e
     while IFS='|' read -r id loc ir fo p s m d f e; do
         [[ -z "$id" ]] && continue
         if [[ "$TARGET_ID" == "all" || "$id" == "$TARGET_ID" ]]; then
@@ -1001,6 +1070,7 @@ bulk_update() {
         apply_all_tunnels
     else
         IFS='|' read -r id loc ir fo p s m d f e <<< "$(grep "^${TARGET_ID}|" "$CONFIG_FILE")"
+        rebuild_nat
         apply_single_tunnel "$id" "$loc" "$ir" "$fo" "$m" "$d" "$f" "$e"
         rebuild_nat
     fi
@@ -1013,7 +1083,8 @@ delete_tunnel() {
     echo -e "  ${DIM}شماره تانل یا عبارت all را وارد کنید${RESET}"
     read -p "  Enter Tunnel ID or all: " DEL_ID
     if [[ "$DEL_ID" == "all" ]]; then
-        while IFS='|' read -r id _; do [[ -n "$id" ]] && stop_tunnel_runtime "$id"; done < "$CONFIG_FILE"
+        local id rest
+        while IFS='|' read -r id rest; do [[ -n "$id" ]] && stop_tunnel_runtime "$id"; done < "$CONFIG_FILE"
         > "$CONFIG_FILE"; rebuild_nat; echo -e "${GREEN}  ✓ All tunnels deleted.${RESET}"
     else
         grep -q "^${DEL_ID}|" "$CONFIG_FILE" || { echo -e "${RED}  ✗ Not found.${RESET}"; return; }
@@ -1042,7 +1113,9 @@ while true; do
     echo -e "       ${DIM}نمایش وضعیت و مشخصات کامل تانل‌ها${RESET}"
     echo -e "   ${CYAN}${BOLD}7${RESET} ▸ ${BOLD}Test & Diagnostics${RESET}"
     echo -e "       ${DIM}تست پینگ، سلامت اتصال و شمارنده پکت‌ها${RESET}"
-    echo -e "   ${RED}${BOLD}8${RESET} ▸ ${BOLD}Delete Tunnel${RESET}"
+    echo -e "   ${YELLOW}${BOLD}8${RESET} ▸ ${BOLD}Restart All Services${RESET}"
+    echo -e "       ${DIM}ری‌استارت کامل تمام تانل‌ها، سرویس‌ها و قوانین شبکه${RESET}"
+    echo -e "   ${RED}${BOLD}9${RESET} ▸ ${BOLD}Delete Tunnel${RESET}"
     echo -e "       ${DIM}حذف تکی یا همگانی تانل‌ها${RESET}"
     echo -e "   ${DIM}${BOLD}0${RESET} ▸ ${DIM}Exit • خروج از برنامه${RESET}"
     echo -e "${DIM}  ────────────────────────────────────────────────${RESET}"
@@ -1056,9 +1129,10 @@ while true; do
         5) bulk_update ;;
         6) list_tunnels ;;
         7) test_tunnel_health ;;
-        8) delete_tunnel ;;
+        8) restart_all_services ;;
+        9) delete_tunnel ;;
         0) exit 0 ;;
-        *) echo -e "${RED}  ✗ Invalid selection. عدد بین 0 تا 8 وارد کنید${RESET}" ;;
+        *) echo -e "${RED}  ✗ Invalid selection. عدد بین 0 تا 9 وارد کنید${RESET}" ;;
     esac
     echo ""
 done
