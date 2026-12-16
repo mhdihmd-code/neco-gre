@@ -282,6 +282,8 @@ echo "[*] Installing neco-gre manager..."
 cat << 'SCRIPT_EOF' > /usr/local/bin/neco-gre
 #!/bin/bash
 
+export LC_ALL=C.UTF-8 2>/dev/null || export LANG=C.UTF-8 2>/dev/null || true
+
 CYAN=$(tput setaf 6 2>/dev/null || printf '\e[36m')
 BLUE=$(tput setaf 4 2>/dev/null || printf '\e[34m')
 MAGENTA=$(tput setaf 5 2>/dev/null || printf '\e[35m')
@@ -310,20 +312,22 @@ show_banner() {
     done < "$CONFIG_FILE"
 
     echo -e "${CYAN}${BOLD}"
-    echo "  ╭──────────────────────────────────────────────────────"
+    echo "  ╭────────────────────────────────────────────────"
     echo "  │  ⚡ NECO GRE TUNNEL MANAGER"
     echo "  │  ${DIM}GitHub: mhdihmd-code/neco-gre${RESET}${CYAN}${BOLD}"
-    echo "  ├──────────────────────────────────────────────────────"
+    echo "  ├────────────────────────────────────────────────"
     echo -e "  │  ${GREEN}● Active: ${active_tuns}/${total_tuns}${RESET}   ${DIM}|${RESET}   ${BLUE}Auto-Reboot: Enabled${RESET}${CYAN}${BOLD}"
-    echo "  ╰──────────────────────────────────────────────────────"
+    echo "  ╰────────────────────────────────────────────────"
     echo -e "${RESET}"
 }
 
 section_header() {
     local title="$1"
+    local fa_sub="$2"
     echo ""
     echo -e "${MAGENTA}${BOLD}  ◈ ${title}${RESET}"
-    echo -e "${DIM}  ──────────────────────────────────────────────────────${RESET}"
+    [[ -n "$fa_sub" ]] && echo -e "${DIM}    ${fa_sub}${RESET}"
+    echo -e "${DIM}  ────────────────────────────────────────────────${RESET}"
 }
 
 get_subnet_octet() { echo $((29 + $1)); }
@@ -382,7 +386,6 @@ stop_tunnel_runtime() {
     command -v fuser >/dev/null 2>&1 && fuser -k -9 "${RELAY_PORT}/udp" >/dev/null 2>&1 || true
     rm -f "/run/neco-relay-${id}.stats" "/var/log/neco-relay-${id}.log"
 
-    # Remove ONLY rules tagged for this specific Tunnel ID
     delete_rules_by_tag "neco-tun-${id}"
 
     ip link del "$TUN_NAME" 2>/dev/null || true
@@ -397,7 +400,7 @@ rebuild_nat() {
 
     local has_iran=0 has_masq=0
 
-    # Pass 1: Protect ALL tunnel transport packets FIRST (highest priority in PREROUTING)
+    # Pass 1: Protect ALL tunnel transport packets FIRST
     while IFS='|' read -r id loc ip_ir ip_fo ports ssh_port fwd_mode disguise fec enc_pass; do
         [[ -z "$id" ]] && continue
         disguise=${disguise:-none}
@@ -415,7 +418,7 @@ rebuild_nat() {
         fi
     done < "$CONFIG_FILE"
 
-    # Pass 2: Protect ALL SSH ports with RETURN so SSH never gets hijacked
+    # Pass 2: Protect ALL SSH ports with RETURN
     if [[ "$has_iran" == "1" ]]; then
         local all_ssh_ports=()
         while IFS='|' read -r id loc ip_ir ip_fo ports ssh_port fwd_mode disguise fec enc_pass; do
@@ -430,7 +433,7 @@ rebuild_nat() {
         done
     fi
 
-    # Pass 3: Specific-port DNAT rules (ports != all)
+    # Pass 3: Specific-port DNAT rules
     while IFS='|' read -r id loc ip_ir ip_fo ports ssh_port fwd_mode disguise fec enc_pass; do
         [[ -z "$id" ]] && continue
         fwd_mode=${fwd_mode:-masquerade}
@@ -481,7 +484,6 @@ apply_single_tunnel() {
     stop_tunnel_runtime "$id"
 
     if [[ "$disguise" == "none" ]]; then
-        # Add unique GRE key automatically if another plain GRE tunnel uses the same IP pair
         local duplicate_plain=0
         while IFS='|' read -r o_id o_loc o_ir o_fo _ _ _ o_dis _ _; do
             [[ -z "$o_id" || "$o_id" == "$id" ]] && continue
@@ -591,19 +593,20 @@ apply_single_tunnel() {
 }
 
 list_tunnels() {
-    section_header "Configured Tunnels  (لیست تانل‌های تعریف‌شده)"
+    section_header "Configured Tunnels" "لیست تانل‌های تعریف‌شده روی این سرور"
     if [[ ! -s "$CONFIG_FILE" ]]; then
-        echo -e "${YELLOW}  [!] No tunnels configured yet.  (هنوز هیچ تانلی ساخته نشده است)${RESET}"
+        echo -e "${YELLOW}  [!] No tunnels configured yet.${RESET}"
+        echo -e "${DIM}      هنوز هیچ تانلی ساخته نشده است${RESET}"
         return 1
     fi
 
     while IFS='|' read -r id loc ip_ir ip_fo ports ssh_port fwd_mode disguise fec enc_pass; do
         [[ -z "$id" ]] && continue
         local octet=$(get_subnet_octet "$id")
-        local role_txt="${YELLOW}FOREIGN (خارج)${RESET}"
+        local role_txt="${YELLOW}FOREIGN • خارج${RESET}"
         local local_ip="132.168.${octet}.1" peer_ip="132.168.${octet}.2"
         if [[ "$loc" == "1" ]]; then
-            role_txt="${CYAN}IRAN (ایران)${RESET}"
+            role_txt="${CYAN}IRAN • ایران${RESET}"
             local_ip="132.168.${octet}.2"
             peer_ip="132.168.${octet}.1"
         fi
@@ -617,12 +620,12 @@ list_tunnels() {
         local enc_txt="${DIM}OFF${RESET}"
         [[ -n "$enc_pass" && "$enc_pass" != "off" ]] && enc_txt="${GREEN}${BOLD}ON${RESET}"
 
-        echo -e "  ${CYAN}╭─${RESET} ${BOLD}Tunnel #${id}${RESET} (${CYAN}neco-${id}${RESET})  |  ${role_txt}  |  ${state_txt}"
+        echo -e "  ${CYAN}╭─${RESET} ${BOLD}Tunnel #${id}${RESET} ${DIM}•${RESET} ${CYAN}neco-${id}${RESET}  ${DIM}|${RESET}  ${role_txt}  ${DIM}|${RESET}  ${state_txt}"
         echo -e "  ${CYAN}│${RESET}  ${BOLD}Server IPs :${RESET} ${ip_ir} ${DIM}⇄${RESET} ${ip_fo}"
-        echo -e "  ${CYAN}│${RESET}  ${BOLD}Tunnel Net :${RESET} 132.168.${octet}.0/30  ${DIM}(Local: .${local_ip##*.} | Peer: .${peer_ip##*.})${RESET}"
+        echo -e "  ${CYAN}│${RESET}  ${BOLD}Tunnel Net :${RESET} 132.168.${octet}.0/30  ${DIM}Local .${local_ip##*.} | Peer .${peer_ip##*.}${RESET}"
         echo -e "  ${CYAN}│${RESET}  ${BOLD}Forward    :${RESET} ${YELLOW}${fwd_mode:-masquerade}${RESET}   ${DIM}|${RESET}   ${BOLD}Ports:${RESET} ${GREEN}${ports}${RESET}"
         echo -e "  ${CYAN}│${RESET}  ${BOLD}Disguise   :${RESET} ${MAGENTA}${disguise:-none}${RESET}   ${DIM}|${RESET}   ${BOLD}FEC:${RESET} ${fec_txt}   ${DIM}|${RESET}   ${BOLD}Enc:${RESET} ${enc_txt}"
-        echo -e "  ${CYAN}╰──────────────────────────────────────────────────────${RESET}"
+        echo -e "  ${CYAN}╰────────────────────────────────────────────────${RESET}"
     done < "$CONFIG_FILE"
     echo ""
     return 0
@@ -630,7 +633,8 @@ list_tunnels() {
 
 test_tunnel_health() {
     list_tunnels || return
-    echo -e "${YELLOW}  ▸ Enter Tunnel ID to test connection (شماره تانل برای تست اتصال):${RESET}"
+    echo -e "${YELLOW}  ▸ Enter Tunnel ID to test connection:${RESET}"
+    echo -e "${DIM}    شماره تانل مورد نظر برای تست اتصال را وارد کنید${RESET}"
     read -p "  > " TEST_ID
     grep -q "^${TEST_ID}|" "$CONFIG_FILE" || { echo -e "${RED}  ✗ Tunnel ID $TEST_ID not found.${RESET}"; return; }
 
@@ -653,39 +657,40 @@ test_tunnel_health() {
         rebuild_nat
     fi
 
-    section_header "Diagnostics for neco-${id}  (نتیجه تست و عیب‌یابی)"
+    section_header "Diagnostics for neco-${id}" "نتیجه تست و عیب‌یابی اتصال تانل"
     if ip link show "neco-${id}" >/dev/null 2>&1; then
-        echo -e "  ${BOLD}Interface neco-${id} :${RESET} ${GREEN}● UP (فعال)${RESET}"
+        echo -e "  ${BOLD}Interface neco-${id} :${RESET} ${GREEN}● UP${RESET} ${DIM}• فعال${RESET}"
     else
-        echo -e "  ${BOLD}Interface neco-${id} :${RESET} ${RED}○ DOWN (غیرفعال)${RESET}"
+        echo -e "  ${BOLD}Interface neco-${id} :${RESET} ${RED}○ DOWN${RESET} ${DIM}• غیرفعال${RESET}"
     fi
 
     local rpid=""
     if [[ "$disguise" != "none" ]]; then
         rpid=$(cat "/run/neco-relay-${id}.pid" 2>/dev/null)
         if [[ -n "$rpid" ]] && kill -0 "$rpid" 2>/dev/null; then
-            echo -e "  ${BOLD}Relay Engine     :${RESET} ${GREEN}● RUNNING (PID $rpid)${RESET}"
+            echo -e "  ${BOLD}Relay Engine     :${RESET} ${GREEN}● RUNNING${RESET} ${DIM}• PID $rpid${RESET}"
         else
             echo -e "  ${BOLD}Relay Engine     :${RESET} ${RED}○ STOPPED${RESET}"
         fi
     fi
 
-    echo -e "  ${DIM}Pinging peer tunnel IP (${PEER_TUN_IP})...${RESET}"
+    echo -e "  ${DIM}Pinging peer tunnel IP ${PEER_TUN_IP}...${RESET}"
     local ok=0; ping -c 3 -W 2 "$PEER_TUN_IP" && ok=1
     if [[ "$disguise" != "none" && -n "$rpid" ]] && kill -0 "$rpid" 2>/dev/null; then
         kill -USR1 "$rpid" 2>/dev/null || true
         sleep 0.2
         if [[ -f "/run/neco-relay-${id}.stats" ]]; then
             echo -e "  ${YELLOW}${BOLD}Packet Counters  :${RESET} $(cat "/run/neco-relay-${id}.stats")"
-            echo -e "  ${DIM}(اگر wire_rx > 0 باشد یعنی پکت‌ها از سرور مقابل دریافت می‌شوند)${RESET}"
+            echo -e "  ${DIM}اگر مقدار دریافتی بیشتر از صفر باشد، پکت‌ها از سرور مقابل می‌رسند${RESET}"
         fi
     fi
     echo ""
     if [[ "$ok" == "1" ]]; then
-        echo -e "  ${GREEN}${BOLD}✓ Tunnel neco-${id} is CONNECTED!  (ارتباط تانل برقرار است)${RESET}"
+        echo -e "  ${GREEN}${BOLD}✓ Tunnel neco-${id} is CONNECTED!${RESET}"
+        echo -e "  ${DIM}ارتباط تانل بین دو سرور برقرار است${RESET}"
     else
-        echo -e "  ${RED}${BOLD}✗ No ping reply from ${PEER_TUN_IP}.  (پاسخ پینگ دریافت نشد)${RESET}"
-        echo -e "  ${DIM}نکته: مطمئن شوید روی سرور مقابل هم همین ID با Disguise و FEC یکسان تنظیم شده باشد.${RESET}"
+        echo -e "  ${RED}${BOLD}✗ No ping reply from ${PEER_TUN_IP}.${RESET}"
+        echo -e "  ${DIM}پاسخ پینگ دریافت نشد؛ تنظیمات دو سرور را بررسی کنید${RESET}"
     fi
 }
 
@@ -720,12 +725,18 @@ EOT
 
 pick_disguise_prompt() {
     echo ""
-    echo -e "  ${BOLD}Select Disguise / Wire Protocol (انتخاب نوع پوشش ترافیک):${RESET}"
-    echo -e "   ${CYAN}${BOLD}1${RESET} ▸ ${BOLD}None (Plain GRE)${RESET}   ${DIM}— سریع‌ترین حالت و کمترین پینگ (بدون واسط)${RESET}"
-    echo -e "   ${CYAN}${BOLD}2${RESET} ▸ ${BOLD}ICMP Request${RESET}       ${DIM}— پوشش پینگ (پایدارترین حالت برای دور زدن محدودیت GRE)${RESET}"
-    echo -e "   ${CYAN}${BOLD}3${RESET} ▸ ${BOLD}ICMP Reply${RESET}         ${DIM}— پوشش پاسخ پینگ (مناسب مسیرهای خاص)${RESET}"
-    echo -e "   ${CYAN}${BOLD}4${RESET} ▸ ${BOLD}DNS (UDP 53)${RESET}       ${DIM}— پوشش کوئری DNS (مناسب شرایط اضطراری)${RESET}"
-    echo -e "   ${CYAN}${BOLD}5${RESET} ▸ ${BOLD}UDP Direct${RESET}         ${DIM}— انتقال مستقیم UDP پورت 17500+ID (سرعت بالا)${RESET}"
+    echo -e "  ${BOLD}Select Disguise / Wire Protocol:${RESET}"
+    echo -e "  ${DIM}انتخاب نوع پوشش ترافیک روی شبکه${RESET}"
+    echo -e "   ${CYAN}${BOLD}1${RESET} ▸ ${BOLD}None • Plain GRE${RESET}"
+    echo -e "       ${DIM}سریع‌ترین حالت و کمترین پینگ بدون برنامه واسط${RESET}"
+    echo -e "   ${CYAN}${BOLD}2${RESET} ▸ ${BOLD}ICMP Request${RESET}"
+    echo -e "       ${DIM}پوشش پینگ • پایدارترین حالت برای دور زدن محدودیت پروتکل 47${RESET}"
+    echo -e "   ${CYAN}${BOLD}3${RESET} ▸ ${BOLD}ICMP Reply${RESET}"
+    echo -e "       ${DIM}پوشش پاسخ پینگ • مناسب مسیرهای خاص${RESET}"
+    echo -e "   ${CYAN}${BOLD}4${RESET} ▸ ${BOLD}DNS • UDP 53${RESET}"
+    echo -e "       ${DIM}پوشش کوئری DNS • مناسب شرایط اضطراری${RESET}"
+    echo -e "   ${CYAN}${BOLD}5${RESET} ▸ ${BOLD}UDP Direct${RESET}"
+    echo -e "       ${DIM}انتقال مستقیم روی پورت UDP • سرعت بالا${RESET}"
     read -p "  Enter 1-5 [default: 1]: " D_OPT
     case "$D_OPT" in
         2) PICKED_DISGUISE="icmp-request" ;;
@@ -737,42 +748,50 @@ pick_disguise_prompt() {
 }
 
 add_tunnel() {
-    section_header "Add New Tunnel  (ساخت تانل جدید)"
+    section_header "Add New Tunnel" "ساخت تانل جدید"
     if [[ -s "$CONFIG_FILE" ]]; then
-        echo -ne "  ${DIM}Existing IDs (آی‌دی‌های موجود): ${YELLOW}"
+        echo -ne "  ${DIM}Existing IDs: ${YELLOW}"
         awk -F'|' 'NF{printf "%s ", $1}' "$CONFIG_FILE"
         echo -e "${RESET}"
     fi
 
-    echo -e "  ${BOLD}1) Tunnel ID (1-224):${RESET} ${DIM}شماره تانل (باید در ایران و خارج یکسان باشد)${RESET}"
+    echo -e "  ${BOLD}1) Tunnel ID [1-224]:${RESET}"
+    echo -e "     ${DIM}شماره تانل را وارد کنید • باید در ایران و خارج یکسان باشد${RESET}"
     read -p "  > " TUN_ID
     if ! [[ "$TUN_ID" =~ ^[1-9][0-9]*$ ]] || (( TUN_ID > 224 )); then
-        echo -e "${RED}  ✗ Invalid Tunnel ID. (عدد بین 1 تا 224 وارد کنید)${RESET}"; return
+        echo -e "${RED}  ✗ Invalid Tunnel ID. عدد بین 1 تا 224 وارد کنید${RESET}"; return
     fi
     if grep -q "^${TUN_ID}|" "$CONFIG_FILE"; then
-        echo -e "${RED}  ✗ Tunnel ID ${TUN_ID} already exists. (این شماره قبلاً ثبت شده است)${RESET}"; return
+        echo -e "${RED}  ✗ Tunnel ID ${TUN_ID} already exists. این شماره قبلاً ثبت شده است${RESET}"; return
     fi
 
     local octet=$(get_subnet_octet "$TUN_ID")
     echo -e "  ${GREEN}✓ Interface: neco-${TUN_ID}  |  Subnet: 132.168.${octet}.0/30${RESET}"
     echo ""
 
-    echo -e "  ${BOLD}2) Server Location (موقعیت این سرور):${RESET}"
-    echo -e "   ${CYAN}${BOLD}1${RESET} ▸ ${BOLD}IRAN${RESET}    ${DIM}— سرور ایران (مبدأ / دریافت‌کننده ترافیک کاربران)${RESET}"
-    echo -e "   ${CYAN}${BOLD}2${RESET} ▸ ${BOLD}FOREIGN${RESET} ${DIM}— سرور خارج (مقصد / پنل و اینترنت آزاد)${RESET}"
+    echo -e "  ${BOLD}2) Server Location:${RESET}"
+    echo -e "     ${DIM}موقعیت این سرور را مشخص کنید${RESET}"
+    echo -e "   ${CYAN}${BOLD}1${RESET} ▸ ${BOLD}IRAN${RESET}"
+    echo -e "       ${DIM}سرور ایران • دریافت‌کننده ترافیک کاربران${RESET}"
+    echo -e "   ${CYAN}${BOLD}2${RESET} ▸ ${BOLD}FOREIGN${RESET}"
+    echo -e "       ${DIM}سرور خارج • مقصد نهایی و پنل${RESET}"
     read -p "  > " LOCATION
     [[ "$LOCATION" != "1" && "$LOCATION" != "2" ]] && { echo -e "${RED}  ✗ Invalid selection.${RESET}"; return; }
 
     echo ""
-    echo -e "  ${BOLD}3) Server Public IPs (آی‌پی‌های عمومی دو سرور):${RESET}"
-    read -p "  IRAN Server IP (آی‌پی ایران)   : " IP_IRAN
-    read -p "  FOREIGN Server IP (آی‌پی خارج): " IP_FOREIGN
+    echo -e "  ${BOLD}3) Server Public IPs:${RESET}"
+    echo -e "     ${DIM}آی‌پی عمومی هر دو سرور را وارد کنید${RESET}"
+    read -p "  IRAN Server IP   : " IP_IRAN
+    read -p "  FOREIGN Server IP: " IP_FOREIGN
     [[ -z "$IP_IRAN" || -z "$IP_FOREIGN" ]] && { echo -e "${RED}  ✗ IPs cannot be empty.${RESET}"; return; }
 
     echo ""
-    echo -e "  ${BOLD}4) Forward Mode (نحوه ارسال آی‌پی کاربر):${RESET}"
-    echo -e "   ${CYAN}${BOLD}1${RESET} ▸ ${BOLD}Masquerade${RESET} ${DIM}— حالت استاندارد (ترافیک با IP تانل ایران به خارج می‌رسد)${RESET}"
-    echo -e "   ${CYAN}${BOLD}2${RESET} ▸ ${BOLD}Real IP${RESET}    ${DIM}— نمایش IP واقعی کاربر در پنل خارج (مناسب محدودیت کاربر)${RESET}"
+    echo -e "  ${BOLD}4) Forward Mode:${RESET}"
+    echo -e "     ${DIM}نحوه ارسال آی‌پی کاربر به سرور خارج${RESET}"
+    echo -e "   ${CYAN}${BOLD}1${RESET} ▸ ${BOLD}Masquerade${RESET}"
+    echo -e "       ${DIM}حالت استاندارد و پیش‌فرض${RESET}"
+    echo -e "   ${CYAN}${BOLD}2${RESET} ▸ ${BOLD}Real IP${RESET}"
+    echo -e "       ${DIM}نمایش آی‌پی واقعی کاربر در پنل خارج${RESET}"
     read -p "  Enter 1 or 2 [default: 1]: " MODE_OPT
     local FWD_MODE="masquerade"; [[ "$MODE_OPT" == "2" ]] && FWD_MODE="realip"
 
@@ -780,13 +799,15 @@ add_tunnel() {
     local DISGUISE="$PICKED_DISGUISE" FEC="off" ENC_PASS="off"
     if [[ "$DISGUISE" != "none" ]]; then
         echo ""
-        echo -e "  ${BOLD}Enable FEC?${RESET} ${DIM}(جبران پکت‌لاست برای گیم/تماس - مصرف ترافیک ~20% بیشتر)${RESET}"
+        echo -e "  ${BOLD}Enable FEC?${RESET}"
+        echo -e "  ${DIM}جبران پکت‌لاست برای گیم و تماس • حدود 20 درصد مصرف ترافیک بیشتر${RESET}"
         read -p "  [y/N]: " F_OPT; [[ "$F_OPT" == [yY]* ]] && FEC="on"
 
-        echo -e "  ${BOLD}Enable Encryption?${RESET} ${DIM}(رمزنگاری لایه تانل - اگر VLESS/Reality دارید N بزنید)${RESET}"
+        echo -e "  ${BOLD}Enable Encryption?${RESET}"
+        echo -e "  ${DIM}رمزنگاری لایه تانل • اگر کانفیگ شما رمزنگاری دارد N بزنید${RESET}"
         read -p "  [y/N]: " E_OPT
         if [[ "$E_OPT" == [yY]* ]]; then
-            read -p "  Passphrase (عبارت رمز مشترک دو سرور): " IPASS
+            read -p "  Passphrase: " IPASS
             ENC_PASS="${IPASS//|/}"; ENC_PASS=${ENC_PASS:-off}
         fi
     fi
@@ -795,12 +816,12 @@ add_tunnel() {
     local detected_ssh=$(get_protected_ssh_ports "22" | tail -n1)
     if [[ "$LOCATION" == "1" ]]; then
         echo ""
-        echo -e "  ${BOLD}5) Ports to Forward (پورت‌های فوروارد به خارج):${RESET}"
-        echo -e "  ${DIM}مثال: 443,8443 یا 1000:2000  |  اگر تانل دیگری دارید حتماً پورت مشخص وارد کنید${RESET}"
+        echo -e "  ${BOLD}5) Ports to Forward:${RESET}"
+        echo -e "  ${DIM}پورت‌های فوروارد مثل 443,8443 • اگر تانل دیگری دارید حتماً پورت مشخص بزنید${RESET}"
         read -p "  Ports [default: all]: " INPUT_PORTS
         PORTS=${INPUT_PORTS:-all}; PORTS=${PORTS// /}
         if [[ "$PORTS" == "all" ]]; then
-            read -p "  SSH Port to keep on IRAN (پورت SSH سرور ایران) [default: ${detected_ssh}]: " INPUT_SSH
+            read -p "  SSH Port to keep on IRAN [default: ${detected_ssh}]: " INPUT_SSH
             SSH_PORT=${INPUT_SSH:-$detected_ssh}
         fi
     fi
@@ -809,30 +830,36 @@ add_tunnel() {
     apply_single_tunnel "$TUN_ID" "$LOCATION" "$IP_IRAN" "$IP_FOREIGN" "$FWD_MODE" "$DISGUISE" "$FEC" "$ENC_PASS"
     rebuild_nat
     setup_persistence
-    echo -e "${GREEN}${BOLD}  ✓ Tunnel neco-${TUN_ID} created and active!  (تانل با موفقیت ساخته و فعال شد)${RESET}"
+    echo -e "${GREEN}${BOLD}  ✓ Tunnel neco-${TUN_ID} created and active!${RESET}"
+    echo -e "${DIM}    تانل با موفقیت ساخته و فعال شد${RESET}"
 }
 
 edit_ports() {
     list_tunnels || return
-    section_header "Edit Tunnel Ports  (ویرایش پورت‌های فوروارد)"
-    read -p "  Enter Tunnel ID (شماره تانل): " TARGET_ID
+    section_header "Edit Tunnel Ports" "ویرایش پورت‌های فوروارد"
+    echo -e "  ${DIM}شماره تانل مورد نظر را وارد کنید${RESET}"
+    read -p "  Enter Tunnel ID: " TARGET_ID
     grep -q "^${TARGET_ID}|" "$CONFIG_FILE" || { echo -e "${RED}  ✗ Tunnel ID not found.${RESET}"; return; }
 
     local line=$(grep "^${TARGET_ID}|" "$CONFIG_FILE")
     IFS='|' read -r id loc ip_ir ip_fo ports ssh_port fwd_mode disguise fec enc_pass <<< "$line"
-    [[ "$loc" != "1" ]] && { echo -e "${YELLOW}  [!] Port forwarding is only configured on the IRAN server. (فقط روی سرور ایران)${RESET}"; return; }
+    [[ "$loc" != "1" ]] && { echo -e "${YELLOW}  [!] Port forwarding is only configured on the IRAN server.${RESET}"; return; }
 
-    echo -e "  Current Ports for ${CYAN}neco-${id}${RESET}: ${YELLOW}${ports}${RESET}  ${DIM}(SSH Port: ${ssh_port})${RESET}"
+    echo -e "  Current Ports for ${CYAN}neco-${id}${RESET}: ${YELLOW}${ports}${RESET}  ${DIM}SSH Port: ${ssh_port}${RESET}"
     echo ""
-    echo -e "   ${CYAN}${BOLD}1${RESET} ▸ ${BOLD}Replace Ports${RESET}   ${DIM}— جایگزینی کل پورت‌ها (مثلاً 443,8443 یا 1000:2000 یا all)${RESET}"
-    echo -e "   ${CYAN}${BOLD}2${RESET} ▸ ${BOLD}Add Port(s)${RESET}     ${DIM}— افزودن پورت جدید به لیست فعلی${RESET}"
-    echo -e "   ${CYAN}${BOLD}3${RESET} ▸ ${BOLD}Remove Port(s)${RESET}  ${DIM}— حذف یک یا چند پورت از لیست فعلی${RESET}"
-    echo -e "   ${CYAN}${BOLD}4${RESET} ▸ ${BOLD}Edit SSH Port${RESET}   ${DIM}— تغییر پورت SSH مستثنی‌شده (در حالت all)${RESET}"
-    read -p "  Select option (1-4): " P_OPT
+    echo -e "   ${CYAN}${BOLD}1${RESET} ▸ ${BOLD}Replace Ports${RESET}"
+    echo -e "       ${DIM}جایگزینی کل پورت‌ها مثل 443,8443 یا 1000:2000 یا all${RESET}"
+    echo -e "   ${CYAN}${BOLD}2${RESET} ▸ ${BOLD}Add Port${RESET}"
+    echo -e "       ${DIM}افزودن پورت جدید به لیست فعلی${RESET}"
+    echo -e "   ${CYAN}${BOLD}3${RESET} ▸ ${BOLD}Remove Port${RESET}"
+    echo -e "       ${DIM}حذف یک یا چند پورت از لیست فعلی${RESET}"
+    echo -e "   ${CYAN}${BOLD}4${RESET} ▸ ${BOLD}Edit SSH Port${RESET}"
+    echo -e "       ${DIM}تغییر پورت SSH مستثنی‌شده${RESET}"
+    read -p "  Select option [1-4]: " P_OPT
     case "$P_OPT" in
-        1) read -p "  New ports (or 'all'): " NP; [[ -n "${NP// /}" ]] && ports="${NP// /}" ;;
-        2) read -p "  Port(s) to add (comma-separated): " AP; AP=${AP// /}; [[ -n "$AP" ]] && { [[ "$ports" == "all" ]] && ports="$AP" || ports="${ports},${AP}"; } ;;
-        3) read -p "  Port(s) to remove (comma-separated): " RP; RP=${RP// /}; IFS=',' read -ra CA <<< "$ports"; IFS=',' read -ra RA <<< "$RP"; u=()
+        1) read -p "  New ports: " NP; [[ -n "${NP// /}" ]] && ports="${NP// /}" ;;
+        2) read -p "  Port to add: " AP; AP=${AP// /}; [[ -n "$AP" ]] && { [[ "$ports" == "all" ]] && ports="$AP" || ports="${ports},${AP}"; } ;;
+        3) read -p "  Port to remove: " RP; RP=${RP// /}; IFS=',' read -ra CA <<< "$ports"; IFS=',' read -ra RA <<< "$RP"; u=()
            for c in "${CA[@]}"; do r=0; for x in "${RA[@]}"; do [[ "$c" == "$x" ]] && r=1; done; [[ "$r" == "0" ]] && u+=("$c"); done
            [[ ${#u[@]} -eq 0 ]] && ports="all" || ports=$(IFS=','; echo "${u[*]}") ;;
         4) read -p "  New SSH port: " NS; [[ -n "$NS" ]] && ssh_port="$NS" ;;
@@ -851,12 +878,15 @@ edit_ports() {
 
 edit_forward_mode() {
     list_tunnels || return
-    section_header "Edit Forward Mode  (تغییر حالت Masquerade / Real IP)"
-    read -p "  Enter Tunnel ID or 'all' (شماره تانل یا all): " TARGET_ID
+    section_header "Edit Forward Mode" "تغییر حالت ارسال آی‌پی کاربر"
+    echo -e "  ${DIM}شماره تانل یا عبارت all را وارد کنید${RESET}"
+    read -p "  Enter Tunnel ID or all: " TARGET_ID
     [[ "$TARGET_ID" != "all" ]] && ! grep -q "^${TARGET_ID}|" "$CONFIG_FILE" && { echo -e "${RED}  ✗ Not found.${RESET}"; return; }
 
-    echo -e "   ${CYAN}${BOLD}1${RESET} ▸ ${BOLD}Masquerade${RESET} ${DIM}— حالت استاندارد (پیش‌فرض)${RESET}"
-    echo -e "   ${CYAN}${BOLD}2${RESET} ▸ ${BOLD}Real IP${RESET}    ${DIM}— انتقال آی‌پی واقعی کاربر (باید در هر دو سرور ست شود)${RESET}"
+    echo -e "   ${CYAN}${BOLD}1${RESET} ▸ ${BOLD}Masquerade${RESET}"
+    echo -e "       ${DIM}حالت استاندارد و پیش‌فرض${RESET}"
+    echo -e "   ${CYAN}${BOLD}2${RESET} ▸ ${BOLD}Real IP${RESET}"
+    echo -e "       ${DIM}انتقال آی‌پی واقعی کاربر • باید در هر دو سرور تنظیم شود${RESET}"
     read -p "  Select 1 or 2: " M_OPT
     local NM=""; [[ "$M_OPT" == "1" ]] && NM="masquerade"; [[ "$M_OPT" == "2" ]] && NM="realip"; [[ -z "$NM" ]] && return
 
@@ -879,27 +909,32 @@ edit_forward_mode() {
 
 edit_disguise_fec_enc() {
     list_tunnels || return
-    section_header "Disguise / FEC / Encryption  (تنظیمات پوشش، پکت‌لاست و رمزنگاری)"
-    echo -e "   ${CYAN}${BOLD}1${RESET} ▸ ${BOLD}Toggle FEC (ON / OFF)${RESET}     ${DIM}— روشن یا خاموش کردن جبران پکت‌لاست${RESET}"
-    echo -e "   ${CYAN}${BOLD}2${RESET} ▸ ${BOLD}Change Disguise${RESET}         ${DIM}— تغییر پوشش (None / ICMP / DNS / UDP)${RESET}"
-    echo -e "   ${CYAN}${BOLD}3${RESET} ▸ ${BOLD}Toggle Encryption${RESET}       ${DIM}— روشن یا خاموش کردن رمزنگاری تانل${RESET}"
-    echo -e "   ${CYAN}${BOLD}4${RESET} ▸ ${BOLD}View Relay Logs${RESET}         ${DIM}— مشاهده لاگ زنده موتور Relay${RESET}"
-    read -p "  Select option (1-4): " OPT
+    section_header "Disguise / FEC / Encryption" "تنظیمات پوشش ترافیک، جبران پکت‌لاست و رمزنگاری"
+    echo -e "   ${CYAN}${BOLD}1${RESET} ▸ ${BOLD}Toggle FEC${RESET}"
+    echo -e "       ${DIM}روشن یا خاموش کردن جبران پکت‌لاست${RESET}"
+    echo -e "   ${CYAN}${BOLD}2${RESET} ▸ ${BOLD}Change Disguise${RESET}"
+    echo -e "       ${DIM}تغییر نوع پوشش ترافیک روی شبکه${RESET}"
+    echo -e "   ${CYAN}${BOLD}3${RESET} ▸ ${BOLD}Toggle Encryption${RESET}"
+    echo -e "       ${DIM}روشن یا خاموش کردن رمزنگاری تانل${RESET}"
+    echo -e "   ${CYAN}${BOLD}4${RESET} ▸ ${BOLD}View Relay Logs${RESET}"
+    echo -e "       ${DIM}مشاهده لاگ موتور انتقال${RESET}"
+    read -p "  Select option [1-4]: " OPT
     if [[ "$OPT" == "4" ]]; then
         read -p "  Enter Tunnel ID: " LID
         tail -n 20 "/var/log/neco-relay-${LID}.log" 2>/dev/null || echo -e "${YELLOW}  [!] No relay log found.${RESET}"
         return
     fi
 
-    read -p "  Enter Tunnel ID or 'all' (شماره تانل یا all): " TARGET_ID
+    echo -e "  ${DIM}شماره تانل یا عبارت all را وارد کنید${RESET}"
+    read -p "  Enter Tunnel ID or all: " TARGET_ID
     [[ "$TARGET_ID" != "all" ]] && ! grep -q "^${TARGET_ID}|" "$CONFIG_FILE" && { echo -e "${RED}  ✗ Not found.${RESET}"; return; }
 
     local TMP=$(mktemp)
     case "$OPT" in
         1)
-            echo -e "   ${CYAN}${BOLD}1${RESET} ▸ ${BOLD}FEC ON${RESET}  ${DIM}— فعال‌سازی جبران پکت‌لاست (مناسب گیم و پکت‌لاست بالا)${RESET}"
-            echo -e "   ${CYAN}${BOLD}2${RESET} ▸ ${BOLD}FEC OFF${RESET} ${DIM}— غیرفعال‌سازی FEC (کمترین مصرف ترافیک)${RESET}"
-            read -p "  Select (1 or 2): " FC
+            echo -e "   ${CYAN}${BOLD}1${RESET} ▸ ${BOLD}FEC ON${RESET}  ${DIM}• فعال‌سازی جبران پکت‌لاست${RESET}"
+            echo -e "   ${CYAN}${BOLD}2${RESET} ▸ ${BOLD}FEC OFF${RESET} ${DIM}• غیرفعال‌سازی و کمترین مصرف ترافیک${RESET}"
+            read -p "  Select [1-2]: " FC
             local NF=""; [[ "$FC" == "1" ]] && NF="on"; [[ "$FC" == "2" ]] && NF="off"; [[ -z "$NF" ]] && { rm -f "$TMP"; return; }
             while IFS='|' read -r id loc ir fo p s m d f e; do
                 [[ -z "$id" ]] && continue; d=${d:-none}
@@ -918,10 +953,10 @@ edit_disguise_fec_enc() {
                 else echo "${id}|${loc}|${ir}|${fo}|${p}|${s}|${m:-masquerade}|${d:-none}|${f}|${e}" >> "$TMP"; fi
             done < "$CONFIG_FILE" ;;
         3)
-            echo -e "   ${CYAN}${BOLD}1${RESET} ▸ ${BOLD}Encryption ON${RESET}  ${DIM}— فعال‌سازی رمزنگاری با عبارت عبور${RESET}"
-            echo -e "   ${CYAN}${BOLD}2${RESET} ▸ ${BOLD}Encryption OFF${RESET} ${DIM}— خاموش کردن رمزنگاری${RESET}"
-            read -p "  Select (1 or 2): " EC
-            local NE="off"; [[ "$EC" == "1" ]] && { read -p "  Passphrase (رمز مشترک): " EP; NE="${EP//|/}"; [[ -z "$NE" ]] && { rm -f "$TMP"; return; }; }
+            echo -e "   ${CYAN}${BOLD}1${RESET} ▸ ${BOLD}Encryption ON${RESET}  ${DIM}• فعال‌سازی رمزنگاری با عبارت عبور${RESET}"
+            echo -e "   ${CYAN}${BOLD}2${RESET} ▸ ${BOLD}Encryption OFF${RESET} ${DIM}• خاموش کردن رمزنگاری${RESET}"
+            read -p "  Select [1-2]: " EC
+            local NE="off"; [[ "$EC" == "1" ]] && { read -p "  Passphrase: " EP; NE="${EP//|/}"; [[ -z "$NE" ]] && { rm -f "$TMP"; return; }; }
             while IFS='|' read -r id loc ir fo p s m d f e; do
                 [[ -z "$id" ]] && continue; d=${d:-none}
                 if [[ "$TARGET_ID" == "all" || "$id" == "$TARGET_ID" ]]; then
@@ -944,14 +979,15 @@ edit_disguise_fec_enc() {
 
 bulk_update() {
     list_tunnels || return
-    section_header "Bulk Update IPs  (تغییر سریع IP سرور ایران یا خارج)"
-    echo -e "   ${CYAN}${BOLD}1${RESET} ▸ ${BOLD}Change IRAN IP${RESET}    ${DIM}— تغییر آی‌پی سرور ایران${RESET}"
-    echo -e "   ${CYAN}${BOLD}2${RESET} ▸ ${BOLD}Change FOREIGN IP${RESET} ${DIM}— تغییر آی‌پی سرور خارج${RESET}"
-    read -p "  Select (1 or 2): " B_OPT
+    section_header "Bulk Update IPs" "تغییر سریع آی‌پی سرور ایران یا خارج"
+    echo -e "   ${CYAN}${BOLD}1${RESET} ▸ ${BOLD}Change IRAN IP${RESET}    ${DIM}• تغییر آی‌پی سرور ایران${RESET}"
+    echo -e "   ${CYAN}${BOLD}2${RESET} ▸ ${BOLD}Change FOREIGN IP${RESET} ${DIM}• تغییر آی‌پی سرور خارج${RESET}"
+    read -p "  Select [1-2]: " B_OPT
     [[ "$B_OPT" != "1" && "$B_OPT" != "2" ]] && return
-    read -p "  Enter Tunnel ID or 'all' (شماره تانل یا all): " TARGET_ID
+    echo -e "  ${DIM}شماره تانل یا عبارت all را وارد کنید${RESET}"
+    read -p "  Enter Tunnel ID or all: " TARGET_ID
     [[ "$TARGET_ID" != "all" ]] && ! grep -q "^${TARGET_ID}|" "$CONFIG_FILE" && { echo -e "${RED}  ✗ Not found.${RESET}"; return; }
-    read -p "  Enter NEW IP (آی‌پی جدید): " NEW_IP; NEW_IP=${NEW_IP// /}; [[ -z "$NEW_IP" ]] && return
+    read -p "  Enter NEW IP: " NEW_IP; NEW_IP=${NEW_IP// /}; [[ -z "$NEW_IP" ]] && return
 
     local TMP=$(mktemp)
     while IFS='|' read -r id loc ir fo p s m d f e; do
@@ -973,8 +1009,9 @@ bulk_update() {
 
 delete_tunnel() {
     list_tunnels || return
-    section_header "Delete Tunnel  (حذف تانل)"
-    read -p "  Enter Tunnel ID to delete or 'all' (شماره تانل یا all): " DEL_ID
+    section_header "Delete Tunnel" "حذف تانل"
+    echo -e "  ${DIM}شماره تانل یا عبارت all را وارد کنید${RESET}"
+    read -p "  Enter Tunnel ID or all: " DEL_ID
     if [[ "$DEL_ID" == "all" ]]; then
         while IFS='|' read -r id _; do [[ -n "$id" ]] && stop_tunnel_runtime "$id"; done < "$CONFIG_FILE"
         > "$CONFIG_FILE"; rebuild_nat; echo -e "${GREEN}  ✓ All tunnels deleted.${RESET}"
@@ -991,17 +1028,26 @@ setup_persistence
 
 while true; do
     show_banner
-    echo -e "   ${CYAN}${BOLD}1${RESET} ▸ ${BOLD}Add New Tunnel${RESET}       ${DIM}— ساخت تانل جدید (ایران / خارج)${RESET}"
-    echo -e "   ${CYAN}${BOLD}2${RESET} ▸ ${BOLD}Edit Tunnel Ports${RESET}    ${DIM}— مدیریت و تغییر پورت‌های فوروارد${RESET}"
-    echo -e "   ${CYAN}${BOLD}3${RESET} ▸ ${BOLD}Edit Forward Mode${RESET}    ${DIM}— تغییر حالت Masquerade یا Real IP${RESET}"
-    echo -e "   ${CYAN}${BOLD}4${RESET} ▸ ${BOLD}Disguise / FEC / Enc${RESET} ${DIM}— تغییر پوشش (ICMP/UDP) و روشن/خاموش FEC${RESET}"
-    echo -e "   ${CYAN}${BOLD}5${RESET} ▸ ${BOLD}Bulk Update (IPs)${RESET}    ${DIM}— تغییر سریع IP سرور ایران یا خارج${RESET}"
-    echo -e "   ${CYAN}${BOLD}6${RESET} ▸ ${BOLD}List Tunnels${RESET}         ${DIM}— نمایش وضعیت و مشخصات تانل‌ها${RESET}"
-    echo -e "   ${CYAN}${BOLD}7${RESET} ▸ ${BOLD}Test & Diagnostics${RESET}   ${DIM}— تست پینگ، سلامت اتصال و شمارنده پکت‌ها${RESET}"
-    echo -e "   ${RED}${BOLD}8${RESET} ▸ ${BOLD}Delete Tunnel${RESET}        ${DIM}— حذف تکی یا همگانی تانل‌ها${RESET}"
-    echo -e "   ${DIM}${BOLD}0${RESET} ▸ ${DIM}Exit                 — خروج از برنامه${RESET}"
-    echo -e "${DIM}  ──────────────────────────────────────────────────────${RESET}"
-    read -p "  Select an option (گزینه مورد نظر را وارد کنید): " CHOICE
+    echo -e "   ${CYAN}${BOLD}1${RESET} ▸ ${BOLD}Add New Tunnel${RESET}"
+    echo -e "       ${DIM}ساخت تانل جدید برای سرور ایران یا خارج${RESET}"
+    echo -e "   ${CYAN}${BOLD}2${RESET} ▸ ${BOLD}Edit Tunnel Ports${RESET}"
+    echo -e "       ${DIM}مدیریت و تغییر پورت‌های فوروارد${RESET}"
+    echo -e "   ${CYAN}${BOLD}3${RESET} ▸ ${BOLD}Edit Forward Mode${RESET}"
+    echo -e "       ${DIM}تغییر حالت استاندارد یا ارسال آی‌پی واقعی کاربر${RESET}"
+    echo -e "   ${CYAN}${BOLD}4${RESET} ▸ ${BOLD}Disguise / FEC / Enc${RESET}"
+    echo -e "       ${DIM}تغییر پوشش ترافیک و روشن یا خاموش کردن جبران پکت‌لاست${RESET}"
+    echo -e "   ${CYAN}${BOLD}5${RESET} ▸ ${BOLD}Bulk Update IPs${RESET}"
+    echo -e "       ${DIM}تغییر سریع آی‌پی سرور ایران یا خارج${RESET}"
+    echo -e "   ${CYAN}${BOLD}6${RESET} ▸ ${BOLD}List Tunnels${RESET}"
+    echo -e "       ${DIM}نمایش وضعیت و مشخصات کامل تانل‌ها${RESET}"
+    echo -e "   ${CYAN}${BOLD}7${RESET} ▸ ${BOLD}Test & Diagnostics${RESET}"
+    echo -e "       ${DIM}تست پینگ، سلامت اتصال و شمارنده پکت‌ها${RESET}"
+    echo -e "   ${RED}${BOLD}8${RESET} ▸ ${BOLD}Delete Tunnel${RESET}"
+    echo -e "       ${DIM}حذف تکی یا همگانی تانل‌ها${RESET}"
+    echo -e "   ${DIM}${BOLD}0${RESET} ▸ ${DIM}Exit • خروج از برنامه${RESET}"
+    echo -e "${DIM}  ────────────────────────────────────────────────${RESET}"
+    echo -e "  ${DIM}گزینه مورد نظر را وارد کنید${RESET}"
+    read -p "  Select an option: " CHOICE
     case "$CHOICE" in
         1) add_tunnel ;;
         2) edit_ports ;;
@@ -1012,7 +1058,7 @@ while true; do
         7) test_tunnel_health ;;
         8) delete_tunnel ;;
         0) exit 0 ;;
-        *) echo -e "${RED}  ✗ Invalid selection. (عدد بین 0 تا 8 وارد کنید)${RESET}" ;;
+        *) echo -e "${RED}  ✗ Invalid selection. عدد بین 0 تا 8 وارد کنید${RESET}" ;;
     esac
     echo ""
 done
