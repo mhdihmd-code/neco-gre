@@ -1,21 +1,838 @@
-#!/bin/bash
+#!/usr/bin/env bash
 set -e
 
-REPO_USER="mhdihmd-code"
-REPO_NAME="neco-gre"
-BRANCH="main"
-RAW_URL="https://raw.githubusercontent.com/${REPO_USER}/${REPO_NAME}/${BRANCH}/neco-gre.sh"
-BIN_PATH="/usr/local/bin/neco-gre"
-
-if [[ $EUID -ne 0 ]]; then
-  echo "[!] Please run as root (e.g. curl -Ls ... | sudo bash)."
-  exit 1
+if [[ "$(id -u)" -ne 0 ]]; then
+    echo "Please run as root (sudo -i)"
+    exit 1
 fi
 
-echo "[*] Downloading NECO Multi-GRE Manager..."
-curl -fsSL "$RAW_URL" -o "$BIN_PATH"
-sed -i 's/\r$//' "$BIN_PATH"
-chmod +x "$BIN_PATH"
+echo "[*] Installing build dependencies..."
+if ! command -v gcc >/dev/null 2>&1; then
+    if command -v apt-get >/dev/null 2>&1; then
+        apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq gcc libc6-dev
+    elif command -v dnf >/dev/null 2>&1; then
+        dnf install -y -q gcc glibc-devel
+    elif command -v yum >/dev/null 2>&1; then
+        yum install -y -q gcc glibc-devel
+    else
+        echo "[!] Please install gcc manually first."
+        exit 1
+    fi
+fi
 
-echo "[+] Installed successfully! Opening menu..."
-exec "$BIN_PATH" </dev/tty
+mkdir -p /usr/local/sbin /usr/local/bin /etc/neco-gre
+
+echo "[*] Compiling neco-relay engine..."
+cat << 'RELAY_EOF' > /tmp/neco-relay.c
+#define _GNU_SOURCE
+#include <arpa/inet.h>
+#include <errno.h>
+#include <netinet/in.h>
+#include <netinet/ip.h>
+#include <signal.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/select.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+#ifndef IP_FREEBIND
+#define IP_FREEBIND 15
+#endif
+
+#define PKT_DATA    0x01
+#define PKT_PARITY  0x02
+#define FEC_K       5
+#define MAX_PAYLOAD 1500
+#define RX_GROUPS   64
+#define WIRE_HDR_SZ 20
+#define DNS_PFX_LEN 41
+
+static volatile sig_atomic_t running = 1, dump_flag = 0;
+static uint64_t st_fou_rx = 0, st_wire_tx = 0, st_wire_rx = 0, st_wire_ok = 0, st_fou_tx = 0;
+static void on_sig(int s) { (void)s; running = 0; }
+static void on_usr1(int s) { (void)s; dump_flag = 1; }
+
+static void write_stats(uint8_t id) {
+    char p[64]; snprintf(p, sizeof(p), "/run/neco-relay-%u.stats", id);
+    FILE *f = fopen(p, "w");
+    if (f) {
+        fprintf(f, "fou_rx=%llu wire_tx=%llu wire_rx=%llu wire_valid=%llu fou_tx=%llu\n",
+                (unsigned long long)st_fou_rx, (unsigned long long)st_wire_tx,
+                (unsigned long long)st_wire_rx, (unsigned long long)st_wire_ok,
+                (unsigned long long)st_fou_tx);
+        fclose(f);
+    }
+}
+
+#define ROTL32(v, n) (((v) << (n)) | ((v) >> (32 - (n))))
+#define QR(a, b, c, d) (a+=b, d^=a, d=ROTL32(d,16), c+=d, b^=c, b=ROTL32(b,12), a+=b, d^=a, d=ROTL32(d,8), c+=d, b^=c, b=ROTL32(b,7))
+
+static void cc20_block(const uint32_t k[8], uint32_t ctr, const uint32_t n[3], uint8_t out[64]) {
+    uint32_t s[16] = {0x61707865,0x3320646e,0x79622d32,0x6b206574,k[0],k[1],k[2],k[3],k[4],k[5],k[6],k[7],ctr,n[0],n[1],n[2]};
+    uint32_t x[16]; memcpy(x, s, sizeof(x));
+    for (int i = 0; i < 10; i++) {
+        QR(x[0],x[4],x[8],x[12]); QR(x[1],x[5],x[9],x[13]); QR(x[2],x[6],x[10],x[14]); QR(x[3],x[7],x[11],x[15]);
+        QR(x[0],x[5],x[10],x[15]); QR(x[1],x[6],x[11],x[12]); QR(x[2],x[7],x[8],x[13]); QR(x[3],x[4],x[9],x[14]);
+    }
+    for (int i = 0; i < 16; i++) {
+        uint32_t v = x[i] + s[i];
+        out[i*4]=v&0xff; out[i*4+1]=(v>>8)&0xff; out[i*4+2]=(v>>16)&0xff; out[i*4+3]=(v>>24)&0xff;
+    }
+}
+
+static void derive_key(const char *pass, uint32_t k[8]) {
+    memset(k, 0, 32);
+    size_t len = strlen(pass);
+    for (size_t i = 0; i < len; i++) ((uint8_t*)k)[i % 32] ^= (uint8_t)pass[i];
+    uint32_t n[3] = {0x4e45434f, 0x47524531, (uint32_t)len};
+    uint8_t b[64]; cc20_block(k, 0, n, b); memcpy(k, b, 32);
+}
+
+static void crypt_buf(const uint32_t k[8], const uint8_t h[16], uint8_t *buf, size_t len) {
+    uint32_t n[3] = {
+        ((uint32_t)h[4]<<24)|((uint32_t)h[5]<<16)|((uint32_t)h[6]<<8)|h[7],
+        ((uint32_t)h[8]<<24)|((uint32_t)h[9]<<16)|((uint32_t)h[10]<<8)|h[11],
+        ((uint32_t)h[12]<<8)|h[13]
+    };
+    uint8_t ks[64]; uint32_t ctr = 1;
+    for (size_t off = 0; off < len; off += 64, ctr++) {
+        cc20_block(k, ctr, n, ks);
+        size_t c = (len - off < 64) ? (len - off) : 64;
+        for (size_t i = 0; i < c; i++) buf[off + i] ^= ks[i];
+    }
+}
+
+static uint32_t tag32(const uint32_t k[8], const uint8_t h[16], const uint8_t *p, size_t plen) {
+    uint32_t acc0 = 0x9e3779b9, acc1 = 0x85ebca6b;
+    for (int i = 0; i < 16; i++) acc0 = ROTL32(acc0 ^ h[i], 5) * 0x27d4eb2f;
+    for (size_t i = 0; i < plen; i++) acc1 = ROTL32(acc1 ^ p[i], 7) + 0x165667b1;
+    uint32_t n[3] = {acc0, acc1, (uint32_t)plen};
+    uint8_t out[64]; cc20_block(k, 0, n, out);
+    return ((uint32_t)out[0]<<24)|((uint32_t)out[1]<<16)|((uint32_t)out[2]<<8)|out[3];
+}
+
+static uint16_t csum16(const void *buf, size_t len) {
+    const uint16_t *p = (const uint16_t *)buf; uint32_t s = 0;
+    while (len > 1) { s += *p++; len -= 2; }
+    if (len == 1) s += *(const uint8_t *)p;
+    while (s >> 16) s = (s & 0xffff) + (s >> 16);
+    return (uint16_t)(~s);
+}
+
+typedef struct {
+    uint32_t gid; int active, rec, has_p, cnt; uint16_t plen;
+    uint8_t pdata[MAX_PAYLOAD + 4], has_s[FEC_K]; uint16_t slen[FEC_K];
+    uint8_t sdata[FEC_K][MAX_PAYLOAD + 4];
+} fec_grp_t;
+static fec_grp_t rxg[RX_GROUPS];
+
+static void recover_fec(fec_grp_t *g, int fsock, const struct sockaddr_in *fdst) {
+    if (g->rec || !g->has_p || g->cnt != FEC_K - 1) return;
+    int miss = -1;
+    for (int i = 0; i < FEC_K; i++) if (!g->has_s[i]) { miss = i; break; }
+    if (miss < 0 || g->plen > MAX_PAYLOAD + 2) return;
+    uint8_t r[MAX_PAYLOAD + 4]; memset(r, 0, sizeof(r)); memcpy(r, g->pdata, g->plen);
+    for (int i = 0; i < FEC_K; i++) {
+        if (i == miss) continue;
+        size_t l = (size_t)g->slen[i] + 2;
+        if (l > sizeof(r)) return;
+        for (size_t b = 0; b < l; b++) r[b] ^= g->sdata[i][b];
+    }
+    uint16_t ol = ((uint16_t)r[0] << 8) | r[1];
+    if (ol > 0 && ol <= MAX_PAYLOAD && (size_t)ol + 2 <= g->plen) {
+        g->rec = 1;
+        if (sendto(fsock, r + 2, ol, 0, (const struct sockaddr *)fdst, sizeof(*fdst)) > 0) st_fou_tx++;
+    }
+}
+
+static const uint8_t dns_pfx[DNS_PFX_LEN] = {
+    0x4e,0x43,0x01,0x00,0x00,0x01,0x00,0x00,0x00,0x00,0x00,0x01,
+    0x03,'t','u','n',0x04,'n','e','c','o',0x03,'c','o','m',0x00,0x00,0x10,0x00,0x01,
+    0x00,0x00,0x29,0x05,0xdc,0x00,0x00,0x00,0x00,0x00,0x00
+};
+
+static void send_pkt(int wsock, int mode, uint8_t id, uint16_t *iseq, const struct sockaddr_in *rem,
+                     uint8_t ptype, uint8_t flags, uint8_t slot, uint32_t seq,
+                     const uint8_t *pay, uint16_t plen, int enc, const uint32_t k[8]) {
+    uint8_t pkt[2048]; size_t pfx = (mode==1||mode==2) ? 8 : (mode==3 ? DNS_PFX_LEN : 0);
+    size_t tw = WIRE_HDR_SZ + plen;
+    if (mode == 3) {
+        memcpy(pkt, dns_pfx, DNS_PFX_LEN);
+        pkt[0] = (seq>>8)&0xff; pkt[1] = seq&0xff; pkt[39] = (tw>>8)&0xff; pkt[40] = tw&0xff;
+    }
+    uint8_t *w = pkt + pfx;
+    w[0]='N'; w[1]='E'; w[2]='C'; w[3]='O'; w[4]=id; w[5]=ptype; w[6]=flags; w[7]=slot;
+    w[8]=(seq>>24)&0xff; w[9]=(seq>>16)&0xff; w[10]=(seq>>8)&0xff; w[11]=seq&0xff;
+    w[12]=(plen>>8)&0xff; w[13]=plen&0xff; w[14]=0; w[15]=0;
+    if (plen > 0) memcpy(w + WIRE_HDR_SZ, pay, plen);
+    if (enc && plen > 0) crypt_buf(k, w, w + WIRE_HDR_SZ, plen);
+    uint32_t t = tag32(k, w, w + WIRE_HDR_SZ, plen);
+    w[16]=(t>>24)&0xff; w[17]=(t>>16)&0xff; w[18]=(t>>8)&0xff; w[19]=t&0xff;
+    if (mode == 1 || mode == 2) {
+        uint16_t iv = htons((uint16_t)(0x4E00 | id)), sv = htons((*iseq)++);
+        pkt[0] = (mode == 1) ? 8 : 0; pkt[1] = 0; pkt[2] = 0; pkt[3] = 0;
+        memcpy(pkt+4, &iv, 2); memcpy(pkt+6, &sv, 2);
+        uint16_t cs = csum16(pkt, 8 + tw); memcpy(pkt+2, &cs, 2);
+    }
+    if (sendto(wsock, pkt, pfx + tw, 0, (const struct sockaddr *)rem, sizeof(*rem)) > 0) st_wire_tx++;
+}
+
+int main(int argc, char **argv) {
+    if (argc < 10) return 1;
+    uint8_t id = (uint8_t)atoi(argv[1]);
+    int mode = !strcmp(argv[2],"icmp-reply") ? 2 : (!strcmp(argv[2],"dns") ? 3 : (!strcmp(argv[2],"udp") ? 4 : 1));
+    int fport = atoi(argv[5]), rport = atoi(argv[6]), fec = atoi(argv[7]), enc = atoi(argv[8]);
+    uint32_t key[8]; memset(key, 0, sizeof(key)); if (enc) derive_key(argv[9], key);
+    signal(SIGTERM, on_sig); signal(SIGINT, on_sig); signal(SIGUSR1, on_usr1);
+
+    int sb = 4*1024*1024, one = 1;
+    int fsock = socket(AF_INET, SOCK_DGRAM, 0);
+    setsockopt(fsock, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+    setsockopt(fsock, SOL_SOCKET, SO_RCVBUF, &sb, sizeof(sb));
+    setsockopt(fsock, SOL_SOCKET, SO_SNDBUF, &sb, sizeof(sb));
+    struct sockaddr_in rb = {.sin_family=AF_INET, .sin_addr.s_addr=htonl(INADDR_LOOPBACK), .sin_port=htons(rport)};
+    if (bind(fsock, (struct sockaddr *)&rb, sizeof(rb)) < 0) { perror("bind fou"); return 1; }
+    struct sockaddr_in fdst = {.sin_family=AF_INET, .sin_addr.s_addr=htonl(INADDR_LOOPBACK), .sin_port=htons(fport)};
+
+    struct sockaddr_in wb = {.sin_family=AF_INET}, rem = {.sin_family=AF_INET};
+    inet_pton(AF_INET, argv[3], &wb.sin_addr); inet_pton(AF_INET, argv[4], &rem.sin_addr);
+    int wsock = (mode==1||mode==2) ? socket(AF_INET, SOCK_RAW, IPPROTO_ICMP) : socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    if (wsock < 0) { perror("wsock"); return 1; }
+    setsockopt(wsock, IPPROTO_IP, IP_FREEBIND, &one, sizeof(one));
+    setsockopt(wsock, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+    setsockopt(wsock, SOL_SOCKET, SO_RCVBUF, &sb, sizeof(sb));
+    setsockopt(wsock, SOL_SOCKET, SO_SNDBUF, &sb, sizeof(sb));
+    if (mode == 3) { wb.sin_port = htons(53); rem.sin_port = htons(53); }
+    else if (mode == 4) { uint16_t up = 17500 + id; wb.sin_port = htons(up); rem.sin_port = htons(up); }
+    if (bind(wsock, (struct sockaddr *)&wb, sizeof(wb)) < 0) { perror("bind wire"); return 1; }
+
+    printf("[OK] neco-relay active on neco-%u (mode=%s, bind=%s, peer=%s, fec=%d)\n", id, argv[2], argv[3], argv[4], fec);
+    fflush(stdout); write_stats(id);
+
+    uint32_t seq = 0; uint16_t iseq = 1, tx_plen = 0; uint8_t tx_par[MAX_PAYLOAD+4], buf[2048];
+    int mfd = (fsock > wsock ? fsock : wsock) + 1;
+    while (running) {
+        if (dump_flag) { dump_flag = 0; write_stats(id); }
+        fd_set rf; FD_ZERO(&rf); FD_SET(fsock, &rf); FD_SET(wsock, &rf);
+        if (select(mfd, &rf, NULL, NULL, NULL) < 0) { if (errno == EINTR) continue; break; }
+        if (FD_ISSET(fsock, &rf)) {
+            ssize_t n = recv(fsock, buf, sizeof(buf), 0);
+            if (n > 4 && n <= MAX_PAYLOAD && ((((uint16_t)buf[2]<<8)|buf[3]) == 0x0800)) {
+                st_fou_rx++; uint16_t pl = (uint16_t)n; uint8_t fl = (fec?1:0)|(enc?2:0);
+                if (!fec) send_pkt(wsock, mode, id, &iseq, &rem, PKT_DATA, fl, 0, seq++, buf, pl, enc, key);
+                else {
+                    uint32_t gid = seq / FEC_K; uint8_t sl = seq % FEC_K;
+                    send_pkt(wsock, mode, id, &iseq, &rem, PKT_DATA, fl, sl, seq++, buf, pl, enc, key);
+                    if (sl == 0) { memset(tx_par, 0, sizeof(tx_par)); tx_plen = 0; }
+                    uint8_t fr[MAX_PAYLOAD+4]; fr[0]=(pl>>8)&0xff; fr[1]=pl&0xff; memcpy(fr+2, buf, pl);
+                    for (size_t b = 0; b < (size_t)pl+2; b++) tx_par[b] ^= fr[b];
+                    if (pl+2 > tx_plen) tx_plen = pl+2;
+                    if (sl == FEC_K-1) send_pkt(wsock, mode, id, &iseq, &rem, PKT_PARITY, fl, FEC_K, gid, tx_par, tx_plen, enc, key);
+                }
+            }
+        }
+        if (FD_ISSET(wsock, &rf)) {
+            struct sockaddr_in src; socklen_t sl = sizeof(src);
+            ssize_t n = recvfrom(wsock, buf, sizeof(buf), 0, (struct sockaddr *)&src, &sl);
+            if (n <= 0 || src.sin_addr.s_addr != rem.sin_addr.s_addr) continue;
+            size_t off = (mode==1||mode==2) ? (((struct iphdr*)buf)->ihl * 4 + 8) : (mode==3 ? DNS_PFX_LEN : 0);
+            if ((size_t)n < off + WIRE_HDR_SZ) continue;
+            uint8_t *w = buf + off; size_t wl = (size_t)n - off;
+            if (w[0]!='N'||w[1]!='E'||w[2]!='C'||w[3]!='O') continue;
+            st_wire_rx++; if (w[4] != id) continue;
+            uint8_t pt=w[5], fl=w[6], slot=w[7];
+            uint32_t rseq=((uint32_t)w[8]<<24)|((uint32_t)w[9]<<16)|((uint32_t)w[10]<<8)|w[11];
+            uint16_t ol=((uint16_t)w[12]<<8)|w[13];
+            uint32_t rtag=((uint32_t)w[16]<<24)|((uint32_t)w[17]<<16)|((uint32_t)w[18]<<8)|w[19];
+            if (WIRE_HDR_SZ + (size_t)ol > wl || tag32(key, w, w+WIRE_HDR_SZ, ol) != rtag) continue;
+            uint8_t *pay = w + WIRE_HDR_SZ;
+            if ((fl&2) && ol>0) { if (!enc) continue; crypt_buf(key, w, pay, ol); } else if (!(fl&2) && enc) continue;
+            st_wire_ok++;
+            if (pt == PKT_DATA) {
+                if (ol > 0 && ol <= MAX_PAYLOAD && sendto(fsock, pay, ol, 0, (struct sockaddr *)&fdst, sizeof(fdst)) > 0) st_fou_tx++;
+                if ((fl&1) && slot < FEC_K && ol <= MAX_PAYLOAD) {
+                    uint32_t gid = rseq / FEC_K; fec_grp_t *g = &rxg[gid % RX_GROUPS];
+                    if (!g->active || g->gid != gid) { memset(g, 0, sizeof(*g)); g->active=1; g->gid=gid; }
+                    if (!g->has_s[slot]) {
+                        g->has_s[slot]=1; g->slen[slot]=ol; g->sdata[slot][0]=(ol>>8)&0xff; g->sdata[slot][1]=ol&0xff;
+                        memcpy(g->sdata[slot]+2, pay, ol); g->cnt++; recover_fec(g, fsock, &fdst);
+                    }
+                }
+            } else if (pt == PKT_PARITY) {
+                fec_grp_t *g = &rxg[rseq % RX_GROUPS];
+                if (!g->active || g->gid != rseq) { memset(g, 0, sizeof(*g)); g->active=1; g->gid=rseq; }
+                if (!g->has_p && ol >= 2 && ol <= MAX_PAYLOAD+2) {
+                    g->has_p=1; g->plen=ol; memcpy(g->pdata, pay, ol); recover_fec(g, fsock, &fdst);
+                }
+            }
+        }
+    }
+    write_stats(id); close(fsock); close(wsock); return 0;
+}
+RELAY_EOF
+
+gcc -O2 -Wall /tmp/neco-relay.c -o /usr/local/sbin/neco-relay
+chmod +x /usr/local/sbin/neco-relay
+rm -f /tmp/neco-relay.c
+
+echo "[*] Installing neco-gre manager..."
+cat << 'SCRIPT_EOF' > /usr/local/bin/neco-gre
+#!/bin/bash
+
+CYAN=$(tput setaf 6)
+YELLOW=$(tput setaf 3)
+GREEN=$(tput setaf 2)
+RED=$(tput setaf 1)
+RESET=$(tput sgr0)
+
+CONFIG_DIR="/etc/neco-gre"
+CONFIG_FILE="$CONFIG_DIR/tunnels.conf"
+BIN_PATH="/usr/local/bin/neco-gre"
+RELAY_BIN="/usr/local/sbin/neco-relay"
+SERVICE_FILE="/etc/systemd/system/neco-gre.service"
+
+mkdir -p "$CONFIG_DIR"
+touch "$CONFIG_FILE"
+
+show_banner() {
+    echo -e "${CYAN}"
+    echo "===================================="
+    echo "   GitHub: neco"
+    echo "   GRE Tunnel Setup Script"
+    echo "===================================="
+    echo -e "${RESET}"
+}
+
+get_subnet_octet() { echo $((29 + $1)); }
+
+get_bind_ip_for() {
+    local d
+    d=$(ip -4 route get "$1" 2>/dev/null | sed -n 's/.* src \([^ ]*\).*/\1/p' | head -n1)
+    echo "${d:-$2}"
+}
+
+cleanup_peer_rules() {
+    local id=$1 peer_ip=$2
+    [[ -z "$peer_ip" ]] && return
+    while iptables -D INPUT -s "$peer_ip" -p icmp -j ACCEPT 2>/dev/null; do :; done
+    while iptables -D INPUT -s "$peer_ip" -p udp --dport 53 -j ACCEPT 2>/dev/null; do :; done
+    while iptables -D INPUT -s "$peer_ip" -p udp --dport "$((17500 + id))" -j ACCEPT 2>/dev/null; do :; done
+    while iptables -D OUTPUT -d "$peer_ip" -p icmp --icmp-type echo-reply -j DROP 2>/dev/null; do :; done
+    while iptables -D OUTPUT -d "$peer_ip" -p icmp --icmp-type echo-request -j DROP 2>/dev/null; do :; done
+    for tbl in raw nat; do
+        for ch in PREROUTING OUTPUT; do
+            iptables -t "$tbl" -S "$ch" 2>/dev/null | grep -E "(-s|-d) ${peer_ip}(/32)? " | sed 's/^-A /-D /' | while read -r r; do
+                iptables -t "$tbl" $r 2>/dev/null
+            done
+        done
+    done
+}
+
+stop_tunnel_runtime() {
+    local id=$1
+    local TUN_NAME="neco-${id}"
+    local octet=$(get_subnet_octet "$id")
+    local FOREIGN_TUN_IP="132.168.${octet}.1"
+    local TABLE_ID=$((1000 + id))
+    local FOU_PORT=$((15500 + id))
+    local RELAY_PORT=$((16500 + id))
+    local PID_FILE="/run/neco-relay-${id}.pid"
+
+    if [[ -f "$PID_FILE" ]]; then
+        local rpid=$(cat "$PID_FILE" 2>/dev/null)
+        [[ -n "$rpid" ]] && kill -9 "$rpid" 2>/dev/null
+        rm -f "$PID_FILE"
+    fi
+    pkill -9 -f "neco-relay ${id} " 2>/dev/null
+    command -v fuser >/dev/null 2>&1 && fuser -k -9 "${RELAY_PORT}/udp" >/dev/null 2>&1
+    rm -f "/run/neco-relay-${id}.stats" "/var/log/neco-relay-${id}.log"
+
+    local line=$(grep "^${id}|" "$CONFIG_FILE" 2>/dev/null)
+    if [[ -n "$line" ]]; then
+        IFS='|' read -r _ _ c_ir c_fo _ _ _ _ _ _ <<< "$line"
+        cleanup_peer_rules "$id" "$c_ir"
+        cleanup_peer_rules "$id" "$c_fo"
+    fi
+
+    ip link del "$TUN_NAME" 2>/dev/null
+    ip tunnel del "$TUN_NAME" 2>/dev/null
+    ip fou del port "$FOU_PORT" 2>/dev/null
+    ip rule del from "$FOREIGN_TUN_IP" table "$TABLE_ID" 2>/dev/null
+    ip route flush table "$TABLE_ID" 2>/dev/null
+}
+
+rebuild_nat() {
+    iptables -t nat -S PREROUTING 2>/dev/null | grep -E "132\.168\.|neco-relay-bypass|neco-gre-bypass" | sed 's/^-A /-D /' | while read -r r; do
+        iptables -t nat $r 2>/dev/null
+    done
+    iptables -t nat -S POSTROUTING 2>/dev/null | grep -E "^-A POSTROUTING (-o neco-[0-9]+ )?-j MASQUERADE$" | sed 's/^-A /-D /' | while read -r r; do
+        iptables -t nat $r 2>/dev/null
+    done
+
+    local has_iran=0 has_masq=0 has_realip=0
+    while IFS='|' read -r id loc ip_ir ip_fo ports ssh_port fwd_mode disguise fec enc_pass; do
+        [[ -z "$id" ]] && continue
+        disguise=${disguise:-none}
+        if [[ "$loc" == "1" ]]; then
+            has_iran=1
+            if [[ "$disguise" == "none" ]]; then
+                iptables -t nat -I PREROUTING 1 -s "$ip_fo" -p 47 -m comment --comment "neco-gre-bypass" -j RETURN
+            elif [[ "$disguise" == "icmp-request" || "$disguise" == "icmp-reply" ]]; then
+                iptables -t nat -I PREROUTING 1 -s "$ip_fo" -p icmp -m comment --comment "neco-relay-bypass" -j RETURN
+            elif [[ "$disguise" == "dns" ]]; then
+                iptables -t nat -I PREROUTING 1 -s "$ip_fo" -p udp --dport 53 -m comment --comment "neco-relay-bypass" -j RETURN
+            elif [[ "$disguise" == "udp" ]]; then
+                iptables -t nat -I PREROUTING 1 -s "$ip_fo" -p udp --dport "$((17500 + id))" -m comment --comment "neco-relay-bypass" -j RETURN
+            fi
+        fi
+    done < "$CONFIG_FILE"
+
+    while IFS='|' read -r id loc ip_ir ip_fo ports ssh_port fwd_mode disguise fec enc_pass; do
+        [[ -z "$id" ]] && continue
+        fwd_mode=${fwd_mode:-masquerade}
+        if [[ "$loc" == "1" ]]; then
+            [[ "$fwd_mode" == "realip" ]] && has_realip=1 || has_masq=1
+            if [[ "$ports" != "all" && -n "$ports" ]]; then
+                local FOREIGN_TUN_IP="132.168.$(get_subnet_octet "$id").1"
+                IFS=',' read -ra PORT_ARR <<< "${ports// /}"
+                for p in "${PORT_ARR[@]}"; do
+                    [[ -z "$p" ]] && continue
+                    iptables -t nat -A PREROUTING ! -i neco-+ -p tcp --dport "$p" -j DNAT --to-destination "$FOREIGN_TUN_IP"
+                    iptables -t nat -A PREROUTING ! -i neco-+ -p udp --dport "$p" -j DNAT --to-destination "$FOREIGN_TUN_IP"
+                done
+            fi
+        fi
+    done < "$CONFIG_FILE"
+
+    while IFS='|' read -r id loc ip_ir ip_fo ports ssh_port fwd_mode disguise fec enc_pass; do
+        [[ -z "$id" ]] && continue
+        if [[ "$loc" == "1" && ( "$ports" == "all" || -z "$ports" ) ]]; then
+            local octet=$(get_subnet_octet "$id")
+            iptables -t nat -A PREROUTING ! -i neco-+ -p tcp --dport "${ssh_port:-22}" -j DNAT --to-destination "132.168.${octet}.2"
+            iptables -t nat -A PREROUTING ! -i neco-+ -j DNAT --to-destination "132.168.${octet}.1"
+        fi
+    done < "$CONFIG_FILE"
+
+    if [[ "$has_iran" == "1" ]]; then
+        sysctl net.ipv4.ip_forward=1 >/dev/null
+        if [[ "$has_masq" == "1" && "$has_realip" == "0" ]]; then
+            iptables -t nat -A POSTROUTING -j MASQUERADE
+        elif [[ "$has_masq" == "1" && "$has_realip" == "1" ]]; then
+            while IFS='|' read -r id loc ip_ir ip_fo ports ssh_port fwd_mode disguise fec enc_pass; do
+                [[ -z "$id" ]] && continue
+                [[ "$loc" == "1" && "${fwd_mode:-masquerade}" == "masquerade" ]] && iptables -t nat -A POSTROUTING -o "neco-${id}" -j MASQUERADE
+            done < "$CONFIG_FILE"
+        fi
+    fi
+}
+
+apply_single_tunnel() {
+    local id=$1 loc=$2 IP_IRAN=$3 IP_FOREIGN=$4 fwd_mode=${5:-masquerade} disguise=${6:-none} fec=${7:-off} enc_pass=${8:-off}
+    local TUN_NAME="neco-${id}" octet=$(get_subnet_octet "$id")
+    local IRAN_TUN_IP="132.168.${octet}.2" FOREIGN_TUN_IP="132.168.${octet}.1"
+    local TABLE_ID=$((1000 + id)) FOU_PORT=$((15500 + id)) RELAY_PORT=$((16500 + id)) GRE_KEY=$((1000 + id))
+
+    stop_tunnel_runtime "$id"
+
+    if [[ "$disguise" == "none" ]]; then
+        if [[ "$loc" == "1" ]]; then
+            echo "[*] Running config for IRAN server ($TUN_NAME | mode: $fwd_mode | disguise: none)..."
+            # sudo iptables -t mangle -A POSTROUTING -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --set-mss 1380
+            # sudo ip link set dev eth0 mtu 1476
+            sudo ip tunnel add "$TUN_NAME" mode gre local "$IP_IRAN" remote "$IP_FOREIGN" ttl 255
+            sudo ip link set "$TUN_NAME" up
+            sudo ip addr add "${IRAN_TUN_IP}/30" dev "$TUN_NAME"
+            sysctl net.ipv4.ip_forward=1
+        elif [[ "$loc" == "2" ]]; then
+            echo "[*] Running config for FOREIGN server ($TUN_NAME | mode: $fwd_mode | disguise: none)..."
+            sudo ip tunnel add "$TUN_NAME" mode gre local "$IP_FOREIGN" remote "$IP_IRAN" ttl 255
+            sudo ip link set "$TUN_NAME" up
+            sudo ip addr add "${FOREIGN_TUN_IP}/30" dev "$TUN_NAME"
+            sudo iptables -C INPUT --proto icmp -j DROP 2>/dev/null || sudo iptables -A INPUT --proto icmp -j DROP
+        fi
+    else
+        modprobe fou 2>/dev/null; modprobe ip_gre 2>/dev/null
+        local LOCAL_PUB="$IP_IRAN" REMOTE_PUB="$IP_FOREIGN" LOCAL_TUN_IP="$IRAN_TUN_IP"
+        [[ "$loc" == "2" ]] && { LOCAL_PUB="$IP_FOREIGN"; REMOTE_PUB="$IP_IRAN"; LOCAL_TUN_IP="$FOREIGN_TUN_IP"; }
+        local BIND_IP=$(get_bind_ip_for "$REMOTE_PUB" "$LOCAL_PUB")
+
+        echo "[*] Running disguised tunnel ($TUN_NAME | disguise: $disguise | FEC: $fec | bind: $BIND_IP)..."
+        ip fou del port "$FOU_PORT" 2>/dev/null
+        ip fou add port "$FOU_PORT" ipproto 47 2>/dev/null
+        if ! ip fou show 2>/dev/null | grep -q "port ${FOU_PORT} "; then
+            echo -e "${RED}[!] Failed to register FOU port $FOU_PORT.${RESET}"
+            return 1
+        fi
+
+        if ! ip link add name "$TUN_NAME" type gre local 127.0.0.1 remote 127.0.0.1 key "$GRE_KEY" ttl 255 encap fou encap-sport "$FOU_PORT" encap-dport "$RELAY_PORT"; then
+            echo -e "${RED}[!] Failed to create FOU GRE interface $TUN_NAME.${RESET}"
+            return 1
+        fi
+
+        sysctl -w "net.ipv6.conf.${TUN_NAME}.disable_ipv6=1" >/dev/null 2>&1
+        ip link set "$TUN_NAME" mtu 1350 up
+        ip addr add "${LOCAL_TUN_IP}/30" dev "$TUN_NAME"
+
+        sysctl -w net.ipv4.icmp_echo_ignore_all=0 >/dev/null
+        sysctl -w net.ipv4.icmp_ratelimit=0 >/dev/null
+        sysctl -w net.ipv4.conf.all.rp_filter=0 >/dev/null
+        sysctl -w net.ipv4.conf.lo.rp_filter=0 >/dev/null
+        sysctl -w "net.ipv4.conf.${TUN_NAME}.rp_filter=0" >/dev/null
+
+        iptables -C FORWARD -i "$TUN_NAME" -j ACCEPT 2>/dev/null || iptables -I FORWARD 1 -i "$TUN_NAME" -j ACCEPT
+        iptables -C FORWARD -o "$TUN_NAME" -j ACCEPT 2>/dev/null || iptables -I FORWARD 1 -o "$TUN_NAME" -j ACCEPT
+
+        if [[ "$disguise" == "icmp-request" || "$disguise" == "icmp-reply" ]]; then
+            iptables -t nat -I PREROUTING 1 -s "$REMOTE_PUB" -p icmp -m comment --comment "neco-relay-bypass" -j RETURN
+            iptables -t raw -I PREROUTING 1 -s "$REMOTE_PUB" -p icmp -j CT --notrack 2>/dev/null || iptables -t raw -I PREROUTING 1 -s "$REMOTE_PUB" -p icmp -j NOTRACK 2>/dev/null
+            iptables -t raw -I OUTPUT 1 -d "$REMOTE_PUB" -p icmp -j CT --notrack 2>/dev/null || iptables -t raw -I OUTPUT 1 -d "$REMOTE_PUB" -p icmp -j NOTRACK 2>/dev/null
+            command -v conntrack >/dev/null 2>&1 && conntrack -D -s "$REMOTE_PUB" -p icmp >/dev/null 2>&1
+            while iptables -C INPUT --proto icmp -j DROP 2>/dev/null; do iptables -D INPUT --proto icmp -j DROP 2>/dev/null; done
+            iptables -I INPUT 1 -s "$REMOTE_PUB" -p icmp -j ACCEPT
+            [[ "$disguise" == "icmp-request" ]] && iptables -I OUTPUT 1 -d "$REMOTE_PUB" -p icmp --icmp-type echo-reply -j DROP
+            [[ "$disguise" == "icmp-reply" ]] && iptables -I OUTPUT 1 -d "$REMOTE_PUB" -p icmp --icmp-type echo-request -j DROP
+        elif [[ "$disguise" == "dns" ]]; then
+            iptables -t nat -I PREROUTING 1 -s "$REMOTE_PUB" -p udp --dport 53 -m comment --comment "neco-relay-bypass" -j RETURN
+            iptables -t raw -I PREROUTING 1 -s "$REMOTE_PUB" -p udp --dport 53 -j CT --notrack 2>/dev/null || iptables -t raw -I PREROUTING 1 -s "$REMOTE_PUB" -p udp --dport 53 -j NOTRACK 2>/dev/null
+            iptables -t raw -I OUTPUT 1 -d "$REMOTE_PUB" -p udp --dport 53 -j CT --notrack 2>/dev/null || iptables -t raw -I OUTPUT 1 -d "$REMOTE_PUB" -p udp --dport 53 -j NOTRACK 2>/dev/null
+            iptables -I INPUT 1 -s "$REMOTE_PUB" -p udp --dport 53 -j ACCEPT
+        elif [[ "$disguise" == "udp" ]]; then
+            local uport=$((17500 + id))
+            iptables -t nat -I PREROUTING 1 -s "$REMOTE_PUB" -p udp --dport "$uport" -m comment --comment "neco-relay-bypass" -j RETURN
+            iptables -t raw -I PREROUTING 1 -s "$REMOTE_PUB" -p udp --dport "$uport" -j CT --notrack 2>/dev/null || iptables -t raw -I PREROUTING 1 -s "$REMOTE_PUB" -p udp --dport "$uport" -j NOTRACK 2>/dev/null
+            iptables -t raw -I OUTPUT 1 -d "$REMOTE_PUB" -p udp --dport "$uport" -j CT --notrack 2>/dev/null || iptables -t raw -I OUTPUT 1 -d "$REMOTE_PUB" -p udp --dport "$uport" -j NOTRACK 2>/dev/null
+            iptables -I INPUT 1 -s "$REMOTE_PUB" -p udp --dport "$uport" -j ACCEPT
+        fi
+
+        local fec_flag=0; [[ "$fec" == "on" ]] && fec_flag=1
+        local enc_flag=0 pass_arg="none"
+        if [[ "$enc_pass" != "off" && -n "$enc_pass" ]]; then enc_flag=1; pass_arg="$enc_pass"; fi
+
+        nohup "$RELAY_BIN" "$id" "$disguise" "$BIND_IP" "$REMOTE_PUB" "$FOU_PORT" "$RELAY_PORT" "$fec_flag" "$enc_flag" "$pass_arg" </dev/null >/var/log/neco-relay-${id}.log 2>&1 &
+        local RPID=$!
+        echo "$RPID" > "/run/neco-relay-${id}.pid"
+        sleep 0.4
+        if ! kill -0 "$RPID" 2>/dev/null; then
+            echo -e "${RED}[!] neco-relay failed to start:${RESET}"
+            cat "/var/log/neco-relay-${id}.log"
+            return 1
+        fi
+        [[ "$loc" == "1" ]] && sysctl net.ipv4.ip_forward=1 >/dev/null
+    fi
+
+    if [[ "$loc" == "2" && "$fwd_mode" == "realip" ]]; then
+        sysctl -w net.ipv4.conf.all.rp_filter=0 >/dev/null
+        sysctl -w "net.ipv4.conf.${TUN_NAME}.rp_filter=0" >/dev/null
+        ip route replace default via "$IRAN_TUN_IP" dev "$TUN_NAME" table "$TABLE_ID"
+        ip rule add from "$FOREIGN_TUN_IP" table "$TABLE_ID"
+    fi
+}
+
+test_tunnel_health() {
+    list_tunnels || return
+    read -p "Enter Tunnel ID to test connection: " TEST_ID
+    grep -q "^${TEST_ID}|" "$CONFIG_FILE" || { echo -e "${RED}[!] Tunnel ID $TEST_ID not found.${RESET}"; return; }
+
+    local line=$(grep "^${TEST_ID}|" "$CONFIG_FILE")
+    IFS='|' read -r id loc ip_ir ip_fo ports ssh_port fwd_mode disguise fec enc_pass <<< "$line"
+    fwd_mode=${fwd_mode:-masquerade}; disguise=${disguise:-none}; fec=${fec:-off}; enc_pass=${enc_pass:-off}
+    local octet=$(get_subnet_octet "$id")
+    local PEER_TUN_IP="132.168.${octet}.1" REMOTE_PUB="$ip_fo"
+    [[ "$loc" == "2" ]] && { PEER_TUN_IP="132.168.${octet}.2"; REMOTE_PUB="$ip_ir"; }
+
+    local need_start=0
+    ip link show "neco-${id}" >/dev/null 2>&1 || need_start=1
+    if [[ "$disguise" != "none" ]]; then
+        local chk=$(cat "/run/neco-relay-${id}.pid" 2>/dev/null)
+        [[ -z "$chk" ]] || ! kill -0 "$chk" 2>/dev/null && need_start=1
+    fi
+    if [[ "$need_start" == "1" ]]; then
+        echo -e "${YELLOW}[*] Starting neco-${id}...${RESET}"
+        apply_single_tunnel "$id" "$loc" "$ip_ir" "$ip_fo" "$fwd_mode" "$disguise" "$fec" "$enc_pass"
+        rebuild_nat
+    fi
+
+    echo -e "${CYAN}--- Diagnostics for neco-${id} ---${RESET}"
+    ip link show "neco-${id}" >/dev/null 2>&1 && echo -e "Interface neco-${id}: ${GREEN}UP${RESET}" || echo -e "Interface neco-${id}: ${RED}DOWN${RESET}"
+    local rpid=""
+    if [[ "$disguise" != "none" ]]; then
+        rpid=$(cat "/run/neco-relay-${id}.pid" 2>/dev/null)
+        [[ -n "$rpid" ]] && kill -0 "$rpid" 2>/dev/null && echo -e "Relay ($disguise): ${GREEN}RUNNING (PID $rpid)${RESET}" || echo -e "Relay ($disguise): ${RED}STOPPED${RESET}"
+    fi
+
+    echo "Pinging peer tunnel IP ($PEER_TUN_IP)..."
+    local ok=0; ping -c 3 -W 2 "$PEER_TUN_IP" && ok=1
+    if [[ "$disguise" != "none" && -n "$rpid" ]] && kill -0 "$rpid" 2>/dev/null; then
+        kill -USR1 "$rpid" 2>/dev/null; sleep 0.2
+        [[ -f "/run/neco-relay-${id}.stats" ]] && echo -e "${YELLOW}Counters:${RESET} $(cat "/run/neco-relay-${id}.stats")"
+    fi
+    [[ "$ok" == "1" ]] && echo -e "${GREEN}[+] Tunnel neco-${id} is CONNECTED!${RESET}" || echo -e "${RED}[!] No ping reply from $PEER_TUN_IP.${RESET}"
+}
+
+apply_all_tunnels() {
+    while IFS='|' read -r id loc ip_ir ip_fo ports ssh_port fwd_mode disguise fec enc_pass; do
+        [[ -z "$id" ]] && continue
+        apply_single_tunnel "$id" "$loc" "$ip_ir" "$ip_fo" "${fwd_mode:-masquerade}" "${disguise:-none}" "${fec:-off}" "${enc_pass:-off}"
+    done < "$CONFIG_FILE"
+    rebuild_nat
+    echo -e "${GREEN}[+] All tunnels applied.${RESET}"
+}
+
+setup_persistence() {
+    if [[ -f "$BIN_PATH" ]] && command -v systemctl >/dev/null 2>&1; then
+        cat <<EOT > "$SERVICE_FILE"
+[Unit]
+Description=Neco GRE Tunnel Persistence Service
+After=network-online.target
+Wants=network-online.target
+[Service]
+Type=oneshot
+ExecStart=$BIN_PATH --restore
+RemainAfterExit=yes
+KillMode=process
+[Install]
+WantedBy=multi-user.target
+EOT
+        systemctl daemon-reload >/dev/null 2>&1
+        systemctl enable neco-gre.service >/dev/null 2>&1
+    fi
+}
+
+pick_disguise_prompt() {
+    echo "Select Disguise:"
+    echo "1 - None (Plain GRE)"
+    echo "2 - ICMP Request"
+    echo "3 - ICMP Reply"
+    echo "4 - DNS (UDP 53)"
+    echo "5 - UDP (17500+ID)"
+    read -p "Enter 1-5 [default: 1]: " D_OPT
+    case "$D_OPT" in
+        2) PICKED_DISGUISE="icmp-request" ;;
+        3) PICKED_DISGUISE="icmp-reply" ;;
+        4) PICKED_DISGUISE="dns" ;;
+        5) PICKED_DISGUISE="udp" ;;
+        *) PICKED_DISGUISE="none" ;;
+    esac
+}
+
+add_tunnel() {
+    echo -e "${YELLOW}--- Add New Tunnel ---${RESET}"
+    [[ -s "$CONFIG_FILE" ]] && { echo -n "Existing IDs: "; awk -F'|' 'NF{printf "%s ", $1}' "$CONFIG_FILE"; echo ""; }
+    read -p "Enter Tunnel ID (1-224): " TUN_ID
+    if ! [[ "$TUN_ID" =~ ^[1-9][0-9]*$ ]] || (( TUN_ID > 224 )); then echo -e "${RED}[!] Invalid ID.${RESET}"; return; fi
+    grep -q "^${TUN_ID}|" "$CONFIG_FILE" && { echo -e "${RED}[!] ID $TUN_ID already exists.${RESET}"; return; }
+
+    echo "1 - IRAN | 2 - FOREIGN"
+    read -p "Location (1 or 2): " LOCATION
+    [[ "$LOCATION" != "1" && "$LOCATION" != "2" ]] && return
+    read -p "IRAN server IP: " IP_IRAN
+    read -p "FOREIGN server IP: " IP_FOREIGN
+
+    echo "Forward Mode: 1 - Masquerade | 2 - Real IP"
+    read -p "Enter 1 or 2 [default: 1]: " MODE_OPT
+    local FWD_MODE="masquerade"; [[ "$MODE_OPT" == "2" ]] && FWD_MODE="realip"
+
+    pick_disguise_prompt
+    local DISGUISE="$PICKED_DISGUISE" FEC="off" ENC_PASS="off"
+    if [[ "$DISGUISE" != "none" ]]; then
+        read -p "Enable FEC? [y/N]: " F_OPT; [[ "$F_OPT" == [yY]* ]] && FEC="on"
+        read -p "Enable Encryption? [y/N]: " E_OPT
+        if [[ "$E_OPT" == [yY]* ]]; then read -p "Passphrase: " IPASS; ENC_PASS="${IPASS//|/}"; ENC_PASS=${ENC_PASS:-off}; fi
+    fi
+
+    local PORTS="all" SSH_PORT="22"
+    if [[ "$LOCATION" == "1" ]]; then
+        read -p "Ports (e.g. 443,8443) [default: all]: " INPUT_PORTS
+        PORTS=${INPUT_PORTS:-all}; PORTS=${PORTS// /}
+        [[ "$PORTS" == "all" ]] && { read -p "SSH port [default: 22]: " INPUT_SSH; SSH_PORT=${INPUT_SSH:-22}; }
+    fi
+
+    echo "${TUN_ID}|${LOCATION}|${IP_IRAN}|${IP_FOREIGN}|${PORTS}|${SSH_PORT}|${FWD_MODE}|${DISGUISE}|${FEC}|${ENC_PASS}" >> "$CONFIG_FILE"
+    apply_single_tunnel "$TUN_ID" "$LOCATION" "$IP_IRAN" "$IP_FOREIGN" "$FWD_MODE" "$DISGUISE" "$FEC" "$ENC_PASS" && rebuild_nat && setup_persistence
+    echo -e "${GREEN}[+] Tunnel neco-${TUN_ID} created.${RESET}"
+}
+
+list_tunnels() {
+    echo -e "${CYAN}--- Configured Tunnels ---${RESET}"
+    [[ ! -s "$CONFIG_FILE" ]] && { echo "No tunnels."; return 1; }
+    printf "%-3s %-7s %-7s %-15s %-15s %-15s %-10s %-12s %-4s %-4s %-8s\n" "ID" "IFACE" "ROLE" "IRAN IP" "FOREIGN IP" "SUBNET" "MODE" "DISGUISE" "FEC" "ENC" "PORTS"
+    while IFS='|' read -r id loc ip_ir ip_fo ports ssh_port fwd_mode disguise fec enc_pass; do
+        [[ -z "$id" ]] && continue
+        local role="FOREIGN"; [[ "$loc" == "1" ]] && role="IRAN"
+        local ed="off"; [[ -n "$enc_pass" && "$enc_pass" != "off" ]] && ed="on"
+        printf "%-3s %-7s %-7s %-15s %-15s %-15s %-10s %-12s %-4s %-4s %-8s\n" \
+            "$id" "neco-$id" "$role" "$ip_ir" "$ip_fo" "132.168.$(get_subnet_octet "$id").0/30" "${fwd_mode:-masquerade}" "${disguise:-none}" "${fec:-off}" "$ed" "$ports"
+    done < "$CONFIG_FILE"
+    echo ""; return 0
+}
+
+edit_ports() {
+    list_tunnels || return
+    read -p "Tunnel ID: " TARGET_ID
+    grep -q "^${TARGET_ID}|" "$CONFIG_FILE" || { echo -e "${RED}[!] Not found.${RESET}"; return; }
+    local line=$(grep "^${TARGET_ID}|" "$CONFIG_FILE")
+    IFS='|' read -r id loc ip_ir ip_fo ports ssh_port fwd_mode disguise fec enc_pass <<< "$line"
+    [[ "$loc" != "1" ]] && { echo -e "${YELLOW}[!] Only on IRAN server.${RESET}"; return; }
+    echo "Current: $ports | 1-Replace  2-Add  3-Remove  4-SSH Port"
+    read -p "Option: " P_OPT
+    case "$P_OPT" in
+        1) read -p "New ports (or all): " NP; [[ -n "${NP// /}" ]] && ports="${NP// /}" ;;
+        2) read -p "Add ports: " AP; AP=${AP// /}; [[ -n "$AP" ]] && { [[ "$ports" == "all" ]] && ports="$AP" || ports="${ports},${AP}"; } ;;
+        3) read -p "Remove ports: " RP; RP=${RP// /}; IFS=',' read -ra CA <<< "$ports"; IFS=',' read -ra RA <<< "$RP"; u=()
+           for c in "${CA[@]}"; do r=0; for x in "${RA[@]}"; do [[ "$c" == "$x" ]] && r=1; done; [[ "$r" == "0" ]] && u+=("$c"); done
+           [[ ${#u[@]} -eq 0 ]] && ports="all" || ports=$(IFS=','; echo "${u[*]}") ;;
+        4) read -p "New SSH port: " NS; [[ -n "$NS" ]] && ssh_port="$NS" ;;
+        *) return ;;
+    esac
+    local TMP=$(mktemp)
+    while IFS='|' read -r c_id c_loc c_ir c_fo c_p c_s c_m c_d c_f c_e; do
+        [[ -z "$c_id" ]] && continue
+        [[ "$c_id" == "$TARGET_ID" ]] && echo "${c_id}|${c_loc}|${c_ir}|${c_fo}|${ports}|${ssh_port}|${c_m:-masquerade}|${c_d:-none}|${c_f:-off}|${c_e:-off}" >> "$TMP" \
+            || echo "${c_id}|${c_loc}|${c_ir}|${c_fo}|${c_p}|${c_s}|${c_m:-masquerade}|${c_d:-none}|${c_f:-off}|${c_e:-off}" >> "$TMP"
+    done < "$CONFIG_FILE"; mv "$TMP" "$CONFIG_FILE"; rebuild_nat
+    echo -e "${GREEN}[+] Updated -> $ports${RESET}"
+}
+
+edit_forward_mode() {
+    list_tunnels || return
+    read -p "Tunnel ID (or 'all'): " TARGET_ID
+    [[ "$TARGET_ID" != "all" ]] && ! grep -q "^${TARGET_ID}|" "$CONFIG_FILE" && return
+    echo "1 - Masquerade | 2 - Real IP"
+    read -p "Enter 1 or 2: " M_OPT
+    local NM=""; [[ "$M_OPT" == "1" ]] && NM="masquerade"; [[ "$M_OPT" == "2" ]] && NM="realip"; [[ -z "$NM" ]] && return
+    local TMP=$(mktemp)
+    while IFS='|' read -r c_id c_loc c_ir c_fo c_p c_s c_m c_d c_f c_e; do
+        [[ -z "$c_id" ]] && continue
+        [[ "$TARGET_ID" == "all" || "$c_id" == "$TARGET_ID" ]] && echo "${c_id}|${c_loc}|${c_ir}|${c_fo}|${c_p}|${c_s}|${NM}|${c_d:-none}|${c_f:-off}|${c_e:-off}" >> "$TMP" \
+            || echo "${c_id}|${c_loc}|${c_ir}|${c_fo}|${c_p}|${c_s}|${c_m:-masquerade}|${c_d:-none}|${c_f:-off}|${c_e:-off}" >> "$TMP"
+    done < "$CONFIG_FILE"; mv "$TMP" "$CONFIG_FILE"
+    if [[ "$TARGET_ID" == "all" ]]; then apply_all_tunnels; else
+        IFS='|' read -r id loc ir fo p s m d f e <<< "$(grep "^${TARGET_ID}|" "$CONFIG_FILE")"
+        apply_single_tunnel "$id" "$loc" "$ir" "$fo" "$m" "$d" "$f" "$e" && rebuild_nat
+    fi
+    echo -e "${GREEN}[+] Mode updated to $NM.${RESET}"
+}
+
+edit_disguise_fec_enc() {
+    list_tunnels || return
+    echo "1 - Toggle FEC (ON / OFF) | 2 - Change Disguise | 3 - Toggle Encryption | 4 - Logs"
+    read -p "Select (1-4): " OPT
+    if [[ "$OPT" == "4" ]]; then read -p "Tunnel ID: " LID; tail -n 20 "/var/log/neco-relay-${LID}.log" 2>/dev/null; return; fi
+    read -p "Tunnel ID (or 'all'): " TARGET_ID
+    [[ "$TARGET_ID" != "all" ]] && ! grep -q "^${TARGET_ID}|" "$CONFIG_FILE" && return
+
+    local TMP=$(mktemp)
+    case "$OPT" in
+        1)
+            echo "1 - FEC ON | 2 - FEC OFF"; read -p "Select: " FC
+            local NF=""; [[ "$FC" == "1" ]] && NF="on"; [[ "$FC" == "2" ]] && NF="off"; [[ -z "$NF" ]] && { rm -f "$TMP"; return; }
+            while IFS='|' read -r id loc ir fo p s m d f e; do
+                [[ -z "$id" ]] && continue; d=${d:-none}
+                if [[ "$TARGET_ID" == "all" || "$id" == "$TARGET_ID" ]]; then
+                    [[ "$d" == "none" && "$NF" == "on" ]] && d="icmp-request"
+                    echo "${id}|${loc}|${ir}|${fo}|${p}|${s}|${m:-masquerade}|${d}|${NF}|${e:-off}" >> "$TMP"
+                else echo "${id}|${loc}|${ir}|${fo}|${p}|${s}|${m:-masquerade}|${d}|${f:-off}|${e:-off}" >> "$TMP"; fi
+            done < "$CONFIG_FILE" ;;
+        2)
+            pick_disguise_prompt; local ND="$PICKED_DISGUISE"
+            while IFS='|' read -r id loc ir fo p s m d f e; do
+                [[ -z "$id" ]] && continue; f=${f:-off}; e=${e:-off}
+                if [[ "$TARGET_ID" == "all" || "$id" == "$TARGET_ID" ]]; then
+                    [[ "$ND" == "none" ]] && { f="off"; e="off"; }
+                    echo "${id}|${loc}|${ir}|${fo}|${p}|${s}|${m:-masquerade}|${ND}|${f}|${e}" >> "$TMP"
+                else echo "${id}|${loc}|${ir}|${fo}|${p}|${s}|${m:-masquerade}|${d:-none}|${f}|${e}" >> "$TMP"; fi
+            done < "$CONFIG_FILE" ;;
+        3)
+            echo "1 - Encryption ON | 2 - Encryption OFF"; read -p "Select: " EC
+            local NE="off"; [[ "$EC" == "1" ]] && { read -p "Passphrase: " EP; NE="${EP//|/}"; [[ -z "$NE" ]] && { rm -f "$TMP"; return; }; }
+            while IFS='|' read -r id loc ir fo p s m d f e; do
+                [[ -z "$id" ]] && continue; d=${d:-none}
+                if [[ "$TARGET_ID" == "all" || "$id" == "$TARGET_ID" ]]; then
+                    [[ "$d" == "none" && "$NE" != "off" ]] && d="icmp-request"
+                    echo "${id}|${loc}|${ir}|${fo}|${p}|${s}|${m:-masquerade}|${d}|${f:-off}|${NE}" >> "$TMP"
+                else echo "${id}|${loc}|${ir}|${fo}|${p}|${s}|${m:-masquerade}|${d}|${f:-off}|${e:-off}" >> "$TMP"; fi
+            done < "$CONFIG_FILE" ;;
+        *) rm -f "$TMP"; return ;;
+    esac
+    mv "$TMP" "$CONFIG_FILE"
+    if [[ "$TARGET_ID" == "all" ]]; then apply_all_tunnels; else
+        IFS='|' read -r id loc ir fo p s m d f e <<< "$(grep "^${TARGET_ID}|" "$CONFIG_FILE")"
+        apply_single_tunnel "$id" "$loc" "$ir" "$fo" "$m" "$d" "$f" "$e" && rebuild_nat
+    fi
+    echo -e "${GREEN}[+] Updated.${RESET}"
+}
+
+bulk_update() {
+    list_tunnels || return
+    echo "1 - Change IRAN IP | 2 - Change FOREIGN IP"
+    read -p "Select (1 or 2): " B_OPT
+    [[ "$B_OPT" != "1" && "$B_OPT" != "2" ]] && return
+    read -p "Enter Tunnel ID (or 'all'): " TARGET_ID
+    [[ "$TARGET_ID" != "all" ]] && ! grep -q "^${TARGET_ID}|" "$CONFIG_FILE" && return
+    read -p "Enter NEW IP: " NEW_IP; NEW_IP=${NEW_IP// /}; [[ -z "$NEW_IP" ]] && return
+    local TMP=$(mktemp)
+    while IFS='|' read -r id loc ir fo p s m d f e; do
+        [[ -z "$id" ]] && continue
+        if [[ "$TARGET_ID" == "all" || "$id" == "$TARGET_ID" ]]; then
+            [[ "$B_OPT" == "1" ]] && ir="$NEW_IP" || fo="$NEW_IP"
+        fi
+        echo "${id}|${loc}|${ir}|${fo}|${p}|${s}|${m:-masquerade}|${d:-none}|${f:-off}|${e:-off}" >> "$TMP"
+    done < "$CONFIG_FILE"; mv "$TMP" "$CONFIG_FILE"
+    if [[ "$TARGET_ID" == "all" ]]; then apply_all_tunnels; else
+        IFS='|' read -r id loc ir fo p s m d f e <<< "$(grep "^${TARGET_ID}|" "$CONFIG_FILE")"
+        apply_single_tunnel "$id" "$loc" "$ir" "$fo" "$m" "$d" "$f" "$e" && rebuild_nat
+    fi
+    echo -e "${GREEN}[+] IP updated.${RESET}"
+}
+
+delete_tunnel() {
+    list_tunnels || return
+    read -p "Enter Tunnel ID to delete (or 'all'): " DEL_ID
+    if [[ "$DEL_ID" == "all" ]]; then
+        while IFS='|' read -r id _; do [[ -n "$id" ]] && stop_tunnel_runtime "$id"; done < "$CONFIG_FILE"
+        > "$CONFIG_FILE"; rebuild_nat; echo -e "${GREEN}[+] All deleted.${RESET}"
+    else
+        grep -q "^${DEL_ID}|" "$CONFIG_FILE" || return
+        stop_tunnel_runtime "$DEL_ID"
+        grep -v "^${DEL_ID}|" "$CONFIG_FILE" > "${CONFIG_FILE}.tmp" && mv "${CONFIG_FILE}.tmp" "$CONFIG_FILE"
+        rebuild_nat; echo -e "${GREEN}[+] Deleted neco-${DEL_ID}.${RESET}"
+    fi
+}
+
+[[ "$1" == "--restore" ]] && { apply_all_tunnels; exit 0; }
+setup_persistence
+
+while true; do
+    show_banner
+    echo "1 - Add New Tunnel (IRAN / FOREIGN)"
+    echo "2 - Edit Tunnel Ports"
+    echo "3 - Edit Forward Mode (Masquerade / Real IP)"
+    echo "4 - Disguise / FEC (ON-OFF) / Encryption"
+    echo "5 - Bulk Update (Change IRAN / FOREIGN IP)"
+    echo "6 - List Tunnels"
+    echo "7 - Test Tunnel (Ping & Packet Counters)"
+    echo "8 - Delete Tunnel"
+    echo "0 - Exit"
+    read -p "Select an option: " CHOICE
+    case "$CHOICE" in
+        1) add_tunnel ;;
+        2) edit_ports ;;
+        3) edit_forward_mode ;;
+        4) edit_disguise_fec_enc ;;
+        5) bulk_update ;;
+        6) list_tunnels ;;
+        7) test_tunnel_health ;;
+        8) delete_tunnel ;;
+        0) exit 0 ;;
+        *) echo -e "${RED}[!] Invalid selection.${RESET}" ;;
+    esac
+    echo ""
+done
+SCRIPT_EOF
+
+chmod +x /usr/local/bin/neco-gre
+echo "[+] Installation complete! Launching neco-gre..."
+exec /usr/local/bin/neco-gre
