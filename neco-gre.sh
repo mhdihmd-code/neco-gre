@@ -394,63 +394,76 @@ edit_forward_mode() {
 
 bulk_update() {
     list_tunnels || return
-    echo -e "${YELLOW}--- Bulk Update ---${RESET}"
-    echo "1 - Bulk Update IRAN IP (for all tunnels at once)"
-    echo "2 - Bulk Update FOREIGN IPs (step through all tunnels)"
-    echo "3 - Bulk Update Forward Mode (Masquerade / Real IP for all)"
-    echo "4 - Bulk Re-apply / Reload all tunnels now"
-    read -p "Select option: " B_OPT
+    echo -e "${YELLOW}--- Bulk Update (Change IP) ---${RESET}"
+    echo "1 - Change IRAN IP"
+    echo "2 - Change FOREIGN IP"
+    read -p "Select option (1 or 2): " B_OPT
 
-    case "$B_OPT" in
-        1)
-            read -p "Enter NEW IRAN server IP for all tunnels: " NEW_IRAN_IP
-            [[ -z "$NEW_IRAN_IP" ]] && return
-            local TMP_FILE=$(mktemp)
-            while IFS='|' read -r id loc ip_ir ip_fo ports ssh_port fwd_mode; do
-                [[ -z "$id" ]] && continue
-                fwd_mode=${fwd_mode:-masquerade}
-                echo "${id}|${loc}|${NEW_IRAN_IP}|${ip_fo}|${ports}|${ssh_port}|${fwd_mode}" >> "$TMP_FILE"
-            done < "$CONFIG_FILE"
-            mv "$TMP_FILE" "$CONFIG_FILE"
-            apply_all_tunnels
-            ;;
-        2)
-            local TMP_FILE=$(mktemp)
-            while IFS='|' read -r id loc ip_ir ip_fo ports ssh_port fwd_mode; do
-                [[ -z "$id" ]] && continue
-                fwd_mode=${fwd_mode:-masquerade}
-                read -p "Tunnel neco-${id} [Current FOREIGN IP: ${ip_fo}] -> New IP (Enter to keep): " NEW_FO_IP
-                NEW_FO_IP=${NEW_FO_IP:-$ip_fo}
-                echo "${id}|${loc}|${ip_ir}|${NEW_FO_IP}|${ports}|${ssh_port}|${fwd_mode}" >> "$TMP_FILE"
-            done < "$CONFIG_FILE"
-            mv "$TMP_FILE" "$CONFIG_FILE"
-            apply_all_tunnels
-            ;;
-        3)
-            echo "Select Forward Mode for all tunnels:"
-            echo "1 - Masquerade (Default)"
-            echo "2 - Real IP"
-            read -p "Enter 1 or 2: " BM_OPT
-            local NEW_MODE=""
-            [[ "$BM_OPT" == "1" ]] && NEW_MODE="masquerade"
-            [[ "$BM_OPT" == "2" ]] && NEW_MODE="realip"
-            [[ -z "$NEW_MODE" ]] && { echo -e "${RED}[!] Invalid option.${RESET}"; return; }
+    if [[ "$B_OPT" != "1" && "$B_OPT" != "2" ]]; then
+        echo -e "${RED}[!] Invalid option.${RESET}"
+        return
+    fi
 
-            local TMP_FILE=$(mktemp)
-            while IFS='|' read -r id loc ip_ir ip_fo ports ssh_port fwd_mode; do
-                [[ -z "$id" ]] && continue
-                echo "${id}|${loc}|${ip_ir}|${ip_fo}|${ports}|${ssh_port}|${NEW_MODE}" >> "$TMP_FILE"
-            done < "$CONFIG_FILE"
-            mv "$TMP_FILE" "$CONFIG_FILE"
-            apply_all_tunnels
-            ;;
-        4)
-            apply_all_tunnels
-            ;;
-        *)
-            echo -e "${RED}[!] Invalid option.${RESET}"
-            ;;
-    esac
+    read -p "Enter Tunnel ID to update (or 'all' for all tunnels): " TARGET_ID
+    if [[ "$TARGET_ID" != "all" ]] && ! grep -q "^${TARGET_ID}|" "$CONFIG_FILE"; then
+        echo -e "${RED}[!] Tunnel ID $TARGET_ID not found.${RESET}"
+        return
+    fi
+
+    local CURRENT_HINT=""
+    if [[ "$TARGET_ID" != "all" ]]; then
+        local cur_line=$(grep "^${TARGET_ID}|" "$CONFIG_FILE")
+        IFS='|' read -r _ _ cur_ir cur_fo _ _ _ <<< "$cur_line"
+        if [[ "$B_OPT" == "1" ]]; then
+            CURRENT_HINT=" [current: ${cur_ir}]"
+        else
+            CURRENT_HINT=" [current: ${cur_fo}]"
+        fi
+    fi
+
+    local NEW_IP=""
+    if [[ "$B_OPT" == "1" ]]; then
+        read -p "Enter NEW IRAN IP${CURRENT_HINT}: " NEW_IP
+    else
+        read -p "Enter NEW FOREIGN IP${CURRENT_HINT}: " NEW_IP
+    fi
+
+    NEW_IP=${NEW_IP// /}
+    if [[ -z "$NEW_IP" ]]; then
+        echo -e "${RED}[!] IP cannot be empty.${RESET}"
+        return
+    fi
+
+    local TMP_FILE=$(mktemp)
+    while IFS='|' read -r id loc ip_ir ip_fo ports ssh_port fwd_mode; do
+        [[ -z "$id" ]] && continue
+        fwd_mode=${fwd_mode:-masquerade}
+        if [[ "$TARGET_ID" == "all" || "$id" == "$TARGET_ID" ]]; then
+            if [[ "$B_OPT" == "1" ]]; then
+                echo "${id}|${loc}|${NEW_IP}|${ip_fo}|${ports}|${ssh_port}|${fwd_mode}" >> "$TMP_FILE"
+            else
+                echo "${id}|${loc}|${ip_ir}|${NEW_IP}|${ports}|${ssh_port}|${fwd_mode}" >> "$TMP_FILE"
+            fi
+        else
+            echo "${id}|${loc}|${ip_ir}|${ip_fo}|${ports}|${ssh_port}|${fwd_mode}" >> "$TMP_FILE"
+        fi
+    done < "$CONFIG_FILE"
+    mv "$TMP_FILE" "$CONFIG_FILE"
+
+    if [[ "$TARGET_ID" == "all" ]]; then
+        apply_all_tunnels
+    else
+        local updated_line=$(grep "^${TARGET_ID}|" "$CONFIG_FILE")
+        IFS='|' read -r id loc ip_ir ip_fo ports ssh_port fwd_mode <<< "$updated_line"
+        apply_single_tunnel "$id" "$loc" "$ip_ir" "$ip_fo" "$fwd_mode"
+        rebuild_nat
+    fi
+
+    if [[ "$B_OPT" == "1" ]]; then
+        echo -e "${GREEN}[+] IRAN IP updated to ${NEW_IP} for target: ${TARGET_ID}.${RESET}"
+    else
+        echo -e "${GREEN}[+] FOREIGN IP updated to ${NEW_IP} for target: ${TARGET_ID}.${RESET}"
+    fi
 }
 
 delete_tunnel() {
@@ -499,7 +512,7 @@ while true; do
     echo "1 - Add New Tunnel (IRAN / FOREIGN)"
     echo "2 - Edit Tunnel Ports"
     echo "3 - Edit Forward Mode (Masquerade / Real IP)"
-    echo "4 - Bulk Update (IPs / Forward Mode / Reload All)"
+    echo "4 - Bulk Update (Change IRAN / FOREIGN IP)"
     echo "5 - List Tunnels"
     echo "6 - Delete Tunnel"
     echo "0 - Exit"
