@@ -27,7 +27,8 @@ CONFIG_DIR="/etc/neco-gre"
 CONFIG_FILE="$CONFIG_DIR/tunnels.conf"
 BIN_PATH="/usr/local/bin/neco-gre"
 SERVICE_FILE="/etc/systemd/system/neco-gre.service"
-SYSCTL_FILE="/etc/sysctl.d/99-neco-bbr.conf"
+SYSCTL_FILE="/etc/sysctl.d/99-golden-gre.conf"
+OLD_SYSCTL_FILE="/etc/sysctl.d/99-neco-bbr.conf"
 
 mkdir -p "$CONFIG_DIR" /etc/sysctl.d
 touch "$CONFIG_FILE"
@@ -210,25 +211,21 @@ EOF
 }
 
 show_tuning_status() {
-    local cc qd rmax wmax trmem twmem tfo mtup avail
+    local cc qd trmem twmem mtup ipfwd avail
     cc=$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || echo "-")
     qd=$(sysctl -n net.core.default_qdisc 2>/dev/null || echo "-")
-    rmax=$(sysctl -n net.core.rmem_max 2>/dev/null || echo "-")
-    wmax=$(sysctl -n net.core.wmem_max 2>/dev/null || echo "-")
     trmem=$(sysctl -n net.ipv4.tcp_rmem 2>/dev/null | tr '\t' ' ' || echo "-")
     twmem=$(sysctl -n net.ipv4.tcp_wmem 2>/dev/null | tr '\t' ' ' || echo "-")
-    tfo=$(sysctl -n net.ipv4.tcp_fastopen 2>/dev/null || echo "-")
     mtup=$(sysctl -n net.ipv4.tcp_mtu_probing 2>/dev/null || echo "-")
+    ipfwd=$(sysctl -n net.ipv4.ip_forward 2>/dev/null || echo "-")
     avail=$(sysctl -n net.ipv4.tcp_available_congestion_control 2>/dev/null || echo "-")
 
     echo -e "  ${CYAN}╭─${RESET} ${BOLD}Current Kernel Network Settings${RESET}"
-    echo -e "  ${CYAN}│${RESET}  ${BOLD}Congestion Ctrl :${RESET} ${GREEN}${cc}${RESET} ${DIM}(available: ${avail})${RESET}"
-    echo -e "  ${CYAN}│${RESET}  ${BOLD}Default Qdisc   :${RESET} ${GREEN}${qd}${RESET}"
-    echo -e "  ${CYAN}│${RESET}  ${BOLD}rmem_max        :${RESET} ${YELLOW}${rmax}${RESET}"
-    echo -e "  ${CYAN}│${RESET}  ${BOLD}wmem_max        :${RESET} ${YELLOW}${wmax}${RESET}"
-    echo -e "  ${CYAN}│${RESET}  ${BOLD}tcp_rmem        :${RESET} ${DIM}${trmem}${RESET}"
-    echo -e "  ${CYAN}│${RESET}  ${BOLD}tcp_wmem        :${RESET} ${DIM}${twmem}${RESET}"
-    echo -e "  ${CYAN}│${RESET}  ${BOLD}tcp_fastopen    :${RESET} ${DIM}${tfo}${RESET}   ${DIM}|${RESET}   ${BOLD}mtu_probing:${RESET} ${DIM}${mtup}${RESET}"
+    echo -e "  ${CYAN}│${RESET}  ${BOLD}default_qdisc   :${RESET} ${GREEN}${qd}${RESET}"
+    echo -e "  ${CYAN}│${RESET}  ${BOLD}congestion_ctrl :${RESET} ${GREEN}${cc}${RESET} ${DIM}(available: ${avail})${RESET}"
+    echo -e "  ${CYAN}│${RESET}  ${BOLD}tcp_rmem        :${RESET} ${YELLOW}${trmem}${RESET}"
+    echo -e "  ${CYAN}│${RESET}  ${BOLD}tcp_wmem        :${RESET} ${YELLOW}${twmem}${RESET}"
+    echo -e "  ${CYAN}│${RESET}  ${BOLD}tcp_mtu_probing :${RESET} ${DIM}${mtup}${RESET}   ${DIM}|${RESET}   ${BOLD}ip_forward:${RESET} ${DIM}${ipfwd}${RESET}"
     if [[ -f "$SYSCTL_FILE" ]]; then
         echo -e "  ${CYAN}│${RESET}  ${BOLD}Profile File    :${RESET} ${GREEN}ACTIVE${RESET} ${DIM}(${SYSCTL_FILE})${RESET}"
     else
@@ -238,13 +235,13 @@ show_tuning_status() {
 }
 
 network_tuning() {
-    section_header "Network Tuning • BBR / FQ / Buffers" "فعال‌سازی یا بازگردانی تنظیمات بهینه‌سازی شبکه به حالت پیش‌فرض"
+    section_header "Network Tuning • Golden GRE" "فعال‌سازی یا بازگردانی به پیش‌فرض تنظیمات بهینه‌سازی کرنل"
     show_tuning_status
     echo ""
-    echo -e "   ${CYAN}${BOLD}1${RESET} ▸ ${BOLD}Enable BBR + FQ + Optimized Buffers${RESET}"
-    echo -e "       ${DIM}فعال‌سازی الگوریتم BBR صف fq و افزایش بافرهای شبکه${RESET}"
+    echo -e "   ${CYAN}${BOLD}1${RESET} ▸ ${BOLD}Enable Golden GRE Tuning${RESET}"
+    echo -e "       ${DIM}فعال‌سازی BBR صف fq بافرهای 128 مگابایتی و mtu_probing و ip_forward${RESET}"
     echo -e "   ${YELLOW}${BOLD}2${RESET} ▸ ${BOLD}Restore Default Settings${RESET}"
-    echo -e "       ${DIM}حذف تنظیمات بهینه و بازگشت به حالت پیش‌فرض سیستم${RESET}"
+    echo -e "       ${DIM}حذف فایل 99-golden-gre.conf و بازگشت به حالت پیش‌فرض کرنل${RESET}"
     echo -e "   ${DIM}${BOLD}0${RESET} ▸ ${DIM}Back • بازگشت به منوی اصلی${RESET}"
     read -p "  Select [0-2]: " T_OPT
 
@@ -257,48 +254,45 @@ network_tuning() {
                 return
             fi
 
+            rm -f "$OLD_SYSCTL_FILE"
             cat <<EOF > "$SYSCTL_FILE"
-# Neco GRE Network Tuning (BBR + FQ + Buffers)
+# Golden GRE — loss-tolerant, forwarding-ready kernel tuning.
+# Installed to /etc/sysctl.d/99-golden-gre.conf ; applied with \`sysctl --system\`.
+
+# Loss-tolerant congestion control: BBR paces to the bottleneck and does not
+# treat non-congestive packet loss as a signal to collapse the window (CUBIC does).
 net.core.default_qdisc = fq
 net.ipv4.tcp_congestion_control = bbr
-net.core.rmem_default = 262144
-net.core.wmem_default = 262144
-net.core.rmem_max = 67108864
-net.core.wmem_max = 67108864
-net.core.netdev_max_backlog = 250000
-net.core.somaxconn = 65535
-net.ipv4.tcp_rmem = 4096 87380 67108864
-net.ipv4.tcp_wmem = 4096 65536 67108864
+
+# Large send/receive windows to fill high bandwidth-delay-product (long-haul) links.
+net.ipv4.tcp_rmem = 4096 1048576 134217728
+net.ipv4.tcp_wmem = 4096 1048576 134217728
+
+# Recover gracefully if the real path MTU is below expectations.
 net.ipv4.tcp_mtu_probing = 1
-net.ipv4.tcp_fastopen = 3
-net.ipv4.tcp_slow_start_after_idle = 0
-net.ipv4.tcp_notsent_lowat = 16384
-net.ipv4.tcp_max_syn_backlog = 8192
+
+# Route traffic through the tunnel (IPv4 only: IPv6 forwarding would make the kernel
+# ignore Router Advertisements and drop a SLAAC-configured default route).
+net.ipv4.ip_forward = 1
 EOF
-            sysctl -p "$SYSCTL_FILE" >/dev/null 2>&1 || true
+            sysctl --system >/dev/null 2>&1 || true
             echo ""
-            echo -e "${GREEN}${BOLD}  ✓ BBR + FQ + Buffers enabled and persisted!${RESET}"
-            echo -e "${DIM}    تنظیمات با موفقیت فعال شدند و پس از ریبوت باقی می‌مانند${RESET}"
+            echo -e "${GREEN}${BOLD}  ✓ Golden GRE tuning enabled and persisted!${RESET}"
+            echo -e "${DIM}    تنظیمات با موفقیت اعمال شدند و پس از ریبوت باقی می‌مانند${RESET}"
             echo ""
             show_tuning_status
             ;;
         2)
-            rm -f "$SYSCTL_FILE"
+            rm -f "$SYSCTL_FILE" "$OLD_SYSCTL_FILE"
             sysctl -w net.core.default_qdisc=pfifo_fast >/dev/null 2>&1 || true
             sysctl -w net.ipv4.tcp_congestion_control=cubic >/dev/null 2>&1 || true
-            sysctl -w net.core.rmem_default=212992 >/dev/null 2>&1 || true
-            sysctl -w net.core.wmem_default=212992 >/dev/null 2>&1 || true
-            sysctl -w net.core.rmem_max=212992 >/dev/null 2>&1 || true
-            sysctl -w net.core.wmem_max=212992 >/dev/null 2>&1 || true
-            sysctl -w net.core.netdev_max_backlog=1000 >/dev/null 2>&1 || true
-            sysctl -w net.core.somaxconn=4096 >/dev/null 2>&1 || true
             sysctl -w "net.ipv4.tcp_rmem=4096 131072 6291456" >/dev/null 2>&1 || true
             sysctl -w "net.ipv4.tcp_wmem=4096 16384 4194304" >/dev/null 2>&1 || true
             sysctl -w net.ipv4.tcp_mtu_probing=0 >/dev/null 2>&1 || true
-            sysctl -w net.ipv4.tcp_fastopen=1 >/dev/null 2>&1 || true
-            sysctl -w net.ipv4.tcp_slow_start_after_idle=1 >/dev/null 2>&1 || true
-            sysctl -w net.ipv4.tcp_notsent_lowat=4294967295 >/dev/null 2>&1 || true
-            sysctl -w net.ipv4.tcp_max_syn_backlog=1024 >/dev/null 2>&1 || true
+            # Keep ip_forward enabled if an IRAN tunnel is active in tunnels.conf
+            if ! awk -F'|' '$2=="1"{f=1} END{exit !f}' "$CONFIG_FILE" 2>/dev/null; then
+                sysctl -w net.ipv4.ip_forward=0 >/dev/null 2>&1 || true
+            fi
             sysctl --system >/dev/null 2>&1 || true
             echo ""
             echo -e "${GREEN}${BOLD}  ✓ Network tuning restored to kernel defaults!${RESET}"
@@ -708,8 +702,8 @@ while true; do
     echo -e "       ${DIM}تغییر سریع آی‌پی سرور ایران یا خارج${RESET}"
     echo -e "   ${CYAN}${BOLD}5${RESET} ▸ ${BOLD}List Tunnels${RESET}"
     echo -e "       ${DIM}نمایش وضعیت و مشخصات کامل تانل‌ها${RESET}"
-    echo -e "   ${YELLOW}${BOLD}6${RESET} ▸ ${BOLD}Network Tuning • BBR / FQ / Buffer${RESET}"
-    echo -e "       ${DIM}فعال‌سازی یا بازگردانی به حالت پیش‌فرض تنظیمات شبکه${RESET}"
+    echo -e "   ${YELLOW}${BOLD}6${RESET} ▸ ${BOLD}Network Tuning • Golden GRE${RESET}"
+    echo -e "       ${DIM}فعال‌سازی یا بازگردانی به پیش‌فرض BBR و fq و بافرها${RESET}"
     echo -e "   ${RED}${BOLD}7${RESET} ▸ ${BOLD}Delete Tunnel${RESET}"
     echo -e "       ${DIM}حذف تکی یا همگانی تانل‌ها${RESET}"
     echo -e "   ${DIM}${BOLD}0${RESET} ▸ ${DIM}Exit • خروج از برنامه${RESET}"
