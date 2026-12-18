@@ -6,7 +6,7 @@ if [[ "$(id -u)" -ne 0 ]]; then
     exit 1
 fi
 
-mkdir -p /usr/local/bin /etc/neco-gre
+mkdir -p /usr/local/bin /etc/neco-gre /etc/sysctl.d
 
 cat << 'SCRIPT_EOF' > /usr/local/bin/neco-gre
 #!/bin/bash
@@ -27,24 +27,28 @@ CONFIG_DIR="/etc/neco-gre"
 CONFIG_FILE="$CONFIG_DIR/tunnels.conf"
 BIN_PATH="/usr/local/bin/neco-gre"
 SERVICE_FILE="/etc/systemd/system/neco-gre.service"
+SYSCTL_FILE="/etc/sysctl.d/99-neco-bbr.conf"
 
-mkdir -p "$CONFIG_DIR"
+mkdir -p "$CONFIG_DIR" /etc/sysctl.d
 touch "$CONFIG_FILE"
 
 show_banner() {
-    local total_tuns=0 active_tuns=0 id rest
+    local total_tuns=0 active_tuns=0 id rest cur_cc cur_qd
     while IFS='|' read -r id rest; do
         [[ -z "$id" ]] && continue
         total_tuns=$((total_tuns + 1))
         ip link show "neco-${id}" >/dev/null 2>&1 && active_tuns=$((active_tuns + 1))
     done < "$CONFIG_FILE"
 
+    cur_cc=$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || echo "unknown")
+    cur_qd=$(sysctl -n net.core.default_qdisc 2>/dev/null || echo "unknown")
+
     echo -e "${CYAN}${BOLD}"
     echo "  ╭────────────────────────────────────────────────"
     echo "  │  ⚡ NECO GRE TUNNEL MANAGER"
     echo "  │  ${DIM}GitHub: mhdihmd-code/neco-gre${RESET}${CYAN}${BOLD}"
     echo "  ├────────────────────────────────────────────────"
-    echo -e "  │  ${GREEN}● Active: ${active_tuns}/${total_tuns}${RESET}   ${DIM}|${RESET}   ${BLUE}Auto-Reboot: Enabled${RESET}${CYAN}${BOLD}"
+    echo -e "  │  ${GREEN}● Active: ${active_tuns}/${total_tuns}${RESET}  ${DIM}|${RESET}  ${YELLOW}TCP: ${cur_cc}/${cur_qd}${RESET}  ${DIM}|${RESET}  ${BLUE}Auto-Reboot: ON${RESET}${CYAN}${BOLD}"
     echo "  ╰────────────────────────────────────────────────"
     echo -e "${RESET}"
 }
@@ -137,9 +141,9 @@ apply_single_tunnel() {
     local FOREIGN_TUN_IP="132.168.${octet}.1"
     local TABLE_ID=$((1000 + id))
 
-    sudo ip tunnel del "$TUN_NAME" 2>/dev/null
-    sudo ip rule del from "$FOREIGN_TUN_IP" table "$TABLE_ID" 2>/dev/null
-    sudo ip route flush table "$TABLE_ID" 2>/dev/null
+    sudo ip tunnel del "$TUN_NAME" 2>/dev/null || true
+    sudo ip rule del from "$FOREIGN_TUN_IP" table "$TABLE_ID" 2>/dev/null || true
+    sudo ip route flush table "$TABLE_ID" 2>/dev/null || true
 
     if [[ "$loc" == "1" ]]; then
         echo -e "${CYAN}  [*] Applying IRAN server config (${TUN_NAME} | ${fwd_mode})...${RESET}"
@@ -203,6 +207,108 @@ EOF
         systemctl daemon-reload >/dev/null 2>&1
         systemctl enable neco-gre.service >/dev/null 2>&1
     fi
+}
+
+show_tuning_status() {
+    local cc qd rmax wmax trmem twmem tfo mtup avail
+    cc=$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || echo "-")
+    qd=$(sysctl -n net.core.default_qdisc 2>/dev/null || echo "-")
+    rmax=$(sysctl -n net.core.rmem_max 2>/dev/null || echo "-")
+    wmax=$(sysctl -n net.core.wmem_max 2>/dev/null || echo "-")
+    trmem=$(sysctl -n net.ipv4.tcp_rmem 2>/dev/null | tr '\t' ' ' || echo "-")
+    twmem=$(sysctl -n net.ipv4.tcp_wmem 2>/dev/null | tr '\t' ' ' || echo "-")
+    tfo=$(sysctl -n net.ipv4.tcp_fastopen 2>/dev/null || echo "-")
+    mtup=$(sysctl -n net.ipv4.tcp_mtu_probing 2>/dev/null || echo "-")
+    avail=$(sysctl -n net.ipv4.tcp_available_congestion_control 2>/dev/null || echo "-")
+
+    echo -e "  ${CYAN}╭─${RESET} ${BOLD}Current Kernel Network Settings${RESET}"
+    echo -e "  ${CYAN}│${RESET}  ${BOLD}Congestion Ctrl :${RESET} ${GREEN}${cc}${RESET} ${DIM}(available: ${avail})${RESET}"
+    echo -e "  ${CYAN}│${RESET}  ${BOLD}Default Qdisc   :${RESET} ${GREEN}${qd}${RESET}"
+    echo -e "  ${CYAN}│${RESET}  ${BOLD}rmem_max        :${RESET} ${YELLOW}${rmax}${RESET}"
+    echo -e "  ${CYAN}│${RESET}  ${BOLD}wmem_max        :${RESET} ${YELLOW}${wmax}${RESET}"
+    echo -e "  ${CYAN}│${RESET}  ${BOLD}tcp_rmem        :${RESET} ${DIM}${trmem}${RESET}"
+    echo -e "  ${CYAN}│${RESET}  ${BOLD}tcp_wmem        :${RESET} ${DIM}${twmem}${RESET}"
+    echo -e "  ${CYAN}│${RESET}  ${BOLD}tcp_fastopen    :${RESET} ${DIM}${tfo}${RESET}   ${DIM}|${RESET}   ${BOLD}mtu_probing:${RESET} ${DIM}${mtup}${RESET}"
+    if [[ -f "$SYSCTL_FILE" ]]; then
+        echo -e "  ${CYAN}│${RESET}  ${BOLD}Profile File    :${RESET} ${GREEN}ACTIVE${RESET} ${DIM}(${SYSCTL_FILE})${RESET}"
+    else
+        echo -e "  ${CYAN}│${RESET}  ${BOLD}Profile File    :${RESET} ${DIM}DEFAULT (not applied)${RESET}"
+    fi
+    echo -e "  ${CYAN}╰────────────────────────────────────────────────${RESET}"
+}
+
+network_tuning() {
+    section_header "Network Tuning • BBR / FQ / Buffers" "فعال‌سازی یا بازگردانی تنظیمات بهینه‌سازی شبکه به حالت پیش‌فرض"
+    show_tuning_status
+    echo ""
+    echo -e "   ${CYAN}${BOLD}1${RESET} ▸ ${BOLD}Enable BBR + FQ + Optimized Buffers${RESET}"
+    echo -e "       ${DIM}فعال‌سازی الگوریتم BBR صف fq و افزایش بافرهای شبکه${RESET}"
+    echo -e "   ${YELLOW}${BOLD}2${RESET} ▸ ${BOLD}Restore Default Settings${RESET}"
+    echo -e "       ${DIM}حذف تنظیمات بهینه و بازگشت به حالت پیش‌فرض سیستم${RESET}"
+    echo -e "   ${DIM}${BOLD}0${RESET} ▸ ${DIM}Back • بازگشت به منوی اصلی${RESET}"
+    read -p "  Select [0-2]: " T_OPT
+
+    case "$T_OPT" in
+        1)
+            modprobe tcp_bbr 2>/dev/null || true
+            if ! sysctl -n net.ipv4.tcp_available_congestion_control 2>/dev/null | grep -qw "bbr"; then
+                echo -e "${RED}  ✗ Kernel does not support BBR.${RESET}"
+                echo -e "${DIM}    کرنل این سرور از BBR پشتیبانی نمی‌کند${RESET}"
+                return
+            fi
+
+            cat <<EOF > "$SYSCTL_FILE"
+# Neco GRE Network Tuning (BBR + FQ + Buffers)
+net.core.default_qdisc = fq
+net.ipv4.tcp_congestion_control = bbr
+net.core.rmem_default = 262144
+net.core.wmem_default = 262144
+net.core.rmem_max = 67108864
+net.core.wmem_max = 67108864
+net.core.netdev_max_backlog = 250000
+net.core.somaxconn = 65535
+net.ipv4.tcp_rmem = 4096 87380 67108864
+net.ipv4.tcp_wmem = 4096 65536 67108864
+net.ipv4.tcp_mtu_probing = 1
+net.ipv4.tcp_fastopen = 3
+net.ipv4.tcp_slow_start_after_idle = 0
+net.ipv4.tcp_notsent_lowat = 16384
+net.ipv4.tcp_max_syn_backlog = 8192
+EOF
+            sysctl -p "$SYSCTL_FILE" >/dev/null 2>&1 || true
+            echo ""
+            echo -e "${GREEN}${BOLD}  ✓ BBR + FQ + Buffers enabled and persisted!${RESET}"
+            echo -e "${DIM}    تنظیمات با موفقیت فعال شدند و پس از ریبوت باقی می‌مانند${RESET}"
+            echo ""
+            show_tuning_status
+            ;;
+        2)
+            rm -f "$SYSCTL_FILE"
+            sysctl -w net.core.default_qdisc=pfifo_fast >/dev/null 2>&1 || true
+            sysctl -w net.ipv4.tcp_congestion_control=cubic >/dev/null 2>&1 || true
+            sysctl -w net.core.rmem_default=212992 >/dev/null 2>&1 || true
+            sysctl -w net.core.wmem_default=212992 >/dev/null 2>&1 || true
+            sysctl -w net.core.rmem_max=212992 >/dev/null 2>&1 || true
+            sysctl -w net.core.wmem_max=212992 >/dev/null 2>&1 || true
+            sysctl -w net.core.netdev_max_backlog=1000 >/dev/null 2>&1 || true
+            sysctl -w net.core.somaxconn=4096 >/dev/null 2>&1 || true
+            sysctl -w "net.ipv4.tcp_rmem=4096 131072 6291456" >/dev/null 2>&1 || true
+            sysctl -w "net.ipv4.tcp_wmem=4096 16384 4194304" >/dev/null 2>&1 || true
+            sysctl -w net.ipv4.tcp_mtu_probing=0 >/dev/null 2>&1 || true
+            sysctl -w net.ipv4.tcp_fastopen=1 >/dev/null 2>&1 || true
+            sysctl -w net.ipv4.tcp_slow_start_after_idle=1 >/dev/null 2>&1 || true
+            sysctl -w net.ipv4.tcp_notsent_lowat=4294967295 >/dev/null 2>&1 || true
+            sysctl -w net.ipv4.tcp_max_syn_backlog=1024 >/dev/null 2>&1 || true
+            sysctl --system >/dev/null 2>&1 || true
+            echo ""
+            echo -e "${GREEN}${BOLD}  ✓ Network tuning restored to kernel defaults!${RESET}"
+            echo -e "${DIM}    تنظیمات بافر و BBR و fq به حالت پیش‌فرض سیستم برگشتند${RESET}"
+            echo ""
+            show_tuning_status
+            ;;
+        0|"") return ;;
+        *) echo -e "${RED}  ✗ Invalid option.${RESET}" ;;
+    esac
 }
 
 add_tunnel() {
@@ -559,9 +665,9 @@ delete_tunnel() {
             [[ -z "$id" ]] && continue
             local octet=$(get_subnet_octet "$id")
             local TABLE_ID=$((1000 + id))
-            sudo ip tunnel del "neco-${id}" 2>/dev/null
-            sudo ip rule del from "132.168.${octet}.1" table "$TABLE_ID" 2>/dev/null
-            sudo ip route flush table "$TABLE_ID" 2>/dev/null
+            sudo ip tunnel del "neco-${id}" 2>/dev/null || true
+            sudo ip rule del from "132.168.${octet}.1" table "$TABLE_ID" 2>/dev/null || true
+            sudo ip route flush table "$TABLE_ID" 2>/dev/null || true
         done < "$CONFIG_FILE"
         > "$CONFIG_FILE"
         rebuild_nat
@@ -573,9 +679,9 @@ delete_tunnel() {
         fi
         local octet=$(get_subnet_octet "$DEL_ID")
         local TABLE_ID=$((1000 + DEL_ID))
-        sudo ip tunnel del "neco-${DEL_ID}" 2>/dev/null
-        sudo ip rule del from "132.168.${octet}.1" table "$TABLE_ID" 2>/dev/null
-        sudo ip route flush table "$TABLE_ID" 2>/dev/null
+        sudo ip tunnel del "neco-${DEL_ID}" 2>/dev/null || true
+        sudo ip rule del from "132.168.${octet}.1" table "$TABLE_ID" 2>/dev/null || true
+        sudo ip route flush table "$TABLE_ID" 2>/dev/null || true
         grep -v "^${DEL_ID}|" "$CONFIG_FILE" > "${CONFIG_FILE}.tmp"
         mv "${CONFIG_FILE}.tmp" "$CONFIG_FILE"
         rebuild_nat
@@ -602,7 +708,9 @@ while true; do
     echo -e "       ${DIM}تغییر سریع آی‌پی سرور ایران یا خارج${RESET}"
     echo -e "   ${CYAN}${BOLD}5${RESET} ▸ ${BOLD}List Tunnels${RESET}"
     echo -e "       ${DIM}نمایش وضعیت و مشخصات کامل تانل‌ها${RESET}"
-    echo -e "   ${RED}${BOLD}6${RESET} ▸ ${BOLD}Delete Tunnel${RESET}"
+    echo -e "   ${YELLOW}${BOLD}6${RESET} ▸ ${BOLD}Network Tuning • BBR / FQ / Buffer${RESET}"
+    echo -e "       ${DIM}فعال‌سازی یا بازگردانی به حالت پیش‌فرض تنظیمات شبکه${RESET}"
+    echo -e "   ${RED}${BOLD}7${RESET} ▸ ${BOLD}Delete Tunnel${RESET}"
     echo -e "       ${DIM}حذف تکی یا همگانی تانل‌ها${RESET}"
     echo -e "   ${DIM}${BOLD}0${RESET} ▸ ${DIM}Exit • خروج از برنامه${RESET}"
     echo -e "${DIM}  ────────────────────────────────────────────────${RESET}"
@@ -615,9 +723,10 @@ while true; do
         3) edit_forward_mode ;;
         4) bulk_update ;;
         5) list_tunnels ;;
-        6) delete_tunnel ;;
+        6) network_tuning ;;
+        7) delete_tunnel ;;
         0) exit 0 ;;
-        *) echo -e "${RED}  ✗ Invalid selection. عدد بین 0 تا 6 وارد کنید${RESET}" ;;
+        *) echo -e "${RED}  ✗ Invalid selection. عدد بین 0 تا 7 وارد کنید${RESET}" ;;
     esac
     echo ""
 done
