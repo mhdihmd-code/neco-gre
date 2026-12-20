@@ -14,17 +14,15 @@ RESET=$(tput sgr0 2>/dev/null || printf '\e[0m')
 
 CONFIG_DIR="/etc/neco-gre"
 CONFIG_FILE="$CONFIG_DIR/tunnels.conf"
-RATIO_CONF="$CONFIG_DIR/ratio.conf"
-RATIO_STATS="/run/neco-ratio.stats"
+RTT_CONF_FILE="$CONFIG_DIR/10g-rtt.conf"
 BIN_PATH="/usr/local/bin/neco-gre"
 TCP_BIN="/usr/local/sbin/neco-tcp"
 KCP_BIN="/usr/local/sbin/neco-kcp"
 STEALTH_BIN="/usr/local/sbin/neco-stealth"
 ICMP_BIN="/usr/local/sbin/neco-icmp"
-RATIO_BIN="/usr/local/sbin/neco-ratio.py"
 SERVICE_FILE="/etc/systemd/system/neco-gre.service"
-RATIO_SERVICE="/etc/systemd/system/neco-ratio.service"
-LIMITS_SYSCTL="/etc/sysctl.d/99-neco-limits.conf"
+SYSCTL_10G_FILE="/etc/sysctl.d/99-z-neco-10g.conf"
+LIMITS_SYSCTL="$SYSCTL_10G_FILE"
 
 mkdir -p "$CONFIG_DIR" /etc/sysctl.d
 touch "$CONFIG_FILE"
@@ -68,6 +66,27 @@ get_bind_ip_for() {
     echo "${d:-$2}"
 }
 
+get_default_iface() {
+    ip -4 route show default 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="dev"){print $(i+1); exit}}'
+}
+
+build_rps_mask() {
+    local cpus="${1:-1}"
+    [[ "$cpus" =~ ^[0-9]+$ ]] || cpus=1
+    (( cpus < 1 )) && cpus=1
+    local full_chunks=$(( cpus / 32 ))
+    local rem=$(( cpus % 32 ))
+    local parts=() i
+    if (( rem > 0 )); then
+        parts+=("$(printf '%x' $(( (1 << rem) - 1 )))")
+    fi
+    for (( i = 0; i < full_chunks; i++ )); do
+        parts+=("ffffffff")
+    done
+    local IFS=','
+    echo "${parts[*]}"
+}
+
 section_header() {
     local title="$1" fa_sub="$2"
     echo ""
@@ -93,40 +112,280 @@ show_banner() {
         is_tunnel_active "$id" "$dir" && active_tuns=$((active_tuns + 1))
     done < "$CONFIG_FILE"
 
-    local rbadge
-    rbadge=$(get_ratio_banner_badge)
+    local tune_badge="${YELLOW}10G: Default${RESET}"
+    if [[ -f "$SYSCTL_10G_FILE" ]]; then
+        local _rtt="100"
+        [[ -f "$RTT_CONF_FILE" ]] && _rtt=$(cat "$RTT_CONF_FILE" 2>/dev/null || echo "100")
+        tune_badge="${GREEN}10G: <=${_rtt}ms${RESET}"
+    fi
 
     echo -e "${CYAN}${BOLD}"
     echo "  ╭────────────────────────────────────────────────────"
-    echo "  │  ⚡ NECO TUNNEL MANAGER (Modular v2.5)"
+    echo "  │  ⚡ NECO TUNNEL MANAGER (Modular v3.0 • 10G)"
     echo "  │  ${DIM}Rev: TCP/WS/KCP/POOL/STEALTH | Dir: GRE/FOU/ICMP${RESET}${CYAN}${BOLD}"
     echo "  ├────────────────────────────────────────────────────"
-    echo -e "  │  ${GREEN}● Active: ${active_tuns}/${total_tuns}${RESET}  ${DIM}|${RESET}  ${rbadge}  ${DIM}|${RESET}  ${BLUE}Auto-Reboot: ON${RESET}${CYAN}${BOLD}"
+    echo -e "  │  ${GREEN}● Active: ${active_tuns}/${total_tuns}${RESET}  ${DIM}|${RESET}  ${tune_badge}  ${DIM}|${RESET}  ${BLUE}Auto-Reboot: ON${RESET}${CYAN}${BOLD}"
     echo "  ╰────────────────────────────────────────────────────"
     echo -e "${RESET}"
 }
 
+# ───────── 10G / 1000+ Online Kernel & NIC Tuning ─────────
+
 apply_kernel_limits() {
-    modprobe tcp_bbr 2>/dev/null || true
-    cat << 'EOF' > "$LIMITS_SYSCTL"
-net.core.somaxconn = 65535
-net.core.netdev_max_backlog = 250000
-net.ipv4.tcp_max_syn_backlog = 65535
-net.core.rmem_max = 16777216
-net.core.wmem_max = 16777216
-net.ipv4.tcp_rmem = 4096 262144 16777216
-net.ipv4.tcp_wmem = 4096 262144 16777216
-net.ipv4.ip_local_port_range = 1024 65535
-net.ipv4.tcp_tw_reuse = 1
-net.ipv4.tcp_slow_start_after_idle = 0
-net.ipv4.tcp_mtu_probing = 1
-net.ipv4.tcp_notsent_lowat = 131072
-net.netfilter.nf_conntrack_max = 524288
+    local rtt_prof="${1:-}"
+    if [[ -z "$rtt_prof" ]]; then
+        [[ -f "$RTT_CONF_FILE" ]] && rtt_prof=$(cat "$RTT_CONF_FILE" 2>/dev/null || echo "100") || rtt_prof="100"
+    fi
+
+    local sock_max=67108864 tcp_max=33554432
+    if [[ "$rtt_prof" == "200" ]]; then
+        sock_max=134217728
+        tcp_max=67108864
+    else
+        rtt_prof="100"
+    fi
+
+    local ct_max=2097152 ct_buckets=524288
+    mkdir -p "$CONFIG_DIR" /etc/sysctl.d /etc/modules-load.d /etc/modprobe.d
+
+    cat << 'MODEOF' > /etc/modules-load.d/neco-10g.conf
+tcp_bbr
+sch_fq
+nf_conntrack
+fou
+ip_gre
+MODEOF
+
+    local mod
+    for mod in tcp_bbr sch_fq nf_conntrack fou ip_gre; do
+        modprobe "$mod" 2>/dev/null || true
+    done
+
+    cat << MODPROBEEOF > /etc/modprobe.d/nf_conntrack.conf
+options nf_conntrack hashsize=${ct_buckets}
+MODPROBEEOF
+
+    if sysctl -w net.netfilter.nf_conntrack_buckets="$ct_buckets" >/dev/null 2>&1; then
+        echo -e "${GREEN}  ✓ nf_conntrack_buckets set live to ${ct_buckets}${RESET}"
+    else
+        echo -e "${YELLOW}  [!] nf_conntrack_buckets is read-only right now; takes effect after reboot.${RESET}"
+    fi
+
+    echo "$rtt_prof" > "$RTT_CONF_FILE"
+    rm -f /etc/sysctl.d/99-neco-limits.conf /etc/sysctl.d/99-golden-gre.conf 2>/dev/null || true
+
+    cat << SYSEOF > "$SYSCTL_10G_FILE"
+# === Neco 10Gbps / 1000+ Online Users Kernel Profile (RTT<=${rtt_prof}ms) ===
+
 net.core.default_qdisc = fq
 net.ipv4.tcp_congestion_control = bbr
-EOF
-    sysctl -p "$LIMITS_SYSCTL" >/dev/null 2>&1 || true
+net.ipv4.ip_forward = 1
+net.ipv4.conf.all.rp_filter = 2
+net.ipv4.conf.default.rp_filter = 2
+
+# WAN reliability & throughput (keep timestamps & SACK ON; tcp_mem left at default)
+net.ipv4.tcp_mtu_probing = 1
+net.ipv4.tcp_timestamps = 1
+net.ipv4.tcp_sack = 1
+net.ipv4.tcp_window_scaling = 1
+net.ipv4.tcp_slow_start_after_idle = 0
+net.ipv4.tcp_no_metrics_save = 1
+net.ipv4.tcp_fastopen = 3
+net.ipv4.tcp_syncookies = 1
+
+# Socket buffers
+net.core.rmem_max = ${sock_max}
+net.core.wmem_max = ${sock_max}
+net.core.rmem_default = 1048576
+net.core.wmem_default = 1048576
+net.core.optmem_max = 1048576
+net.ipv4.tcp_rmem = 4096 87380 ${tcp_max}
+net.ipv4.tcp_wmem = 4096 65536 ${tcp_max}
+net.ipv4.udp_rmem_min = 16384
+net.ipv4.udp_wmem_min = 16384
+
+# Queues, softirq budget & RFS
+net.core.somaxconn = 32768
+net.ipv4.tcp_max_syn_backlog = 32768
+net.core.netdev_max_backlog = 65536
+net.core.netdev_budget = 600
+net.core.netdev_budget_usecs = 4000
+net.core.rps_sock_flow_entries = 65536
+
+# Ports & socket lifecycle
+net.ipv4.ip_local_port_range = 10240 65535
+net.ipv4.tcp_tw_reuse = 1
+net.ipv4.tcp_fin_timeout = 15
+net.ipv4.tcp_max_tw_buckets = 1048576
+net.ipv4.tcp_max_orphans = 262144
+
+# Connection tracking
+net.netfilter.nf_conntrack_max = ${ct_max}
+net.netfilter.nf_conntrack_tcp_timeout_established = 1200
+net.netfilter.nf_conntrack_tcp_timeout_time_wait = 60
+net.netfilter.nf_conntrack_tcp_timeout_fin_wait = 60
+net.netfilter.nf_conntrack_tcp_timeout_close_wait = 30
+net.netfilter.nf_conntrack_udp_timeout = 30
+net.netfilter.nf_conntrack_udp_timeout_stream = 60
+net.netfilter.nf_conntrack_tcp_be_liberal = 1
+
+# File descriptor ceilings
+fs.file-max = 2097152
+fs.nr_open = 2097152
+SYSEOF
+
+    sysctl --system >/dev/null 2>&1 || sysctl -p "$SYSCTL_10G_FILE" >/dev/null 2>&1 || true
 }
+
+apply_nic_10g_tuning() {
+    local iface
+    iface=$(get_default_iface)
+    [[ -n "$iface" && -d "/sys/class/net/${iface}" ]] || return 0
+
+    ip link set dev "$iface" txqueuelen 10000 2>/dev/null || true
+
+    if command -v ethtool >/dev/null 2>&1; then
+        local max_rx max_tx feat
+        max_rx=$(ethtool -g "$iface" 2>/dev/null | awk '/Pre-set maximums:/{f=1;next} /Current hardware settings:/{f=0} f && $1=="RX:"{print $2; exit}')
+        max_tx=$(ethtool -g "$iface" 2>/dev/null | awk '/Pre-set maximums:/{f=1;next} /Current hardware settings:/{f=0} f && $1=="TX:"{print $2; exit}')
+        if [[ "${max_rx:-}" =~ ^[0-9]+$ && "$max_rx" -gt 0 && "${max_tx:-}" =~ ^[0-9]+$ && "$max_tx" -gt 0 ]]; then
+            ethtool -G "$iface" rx "$max_rx" tx "$max_tx" 2>/dev/null || true
+        fi
+
+        for feat in gro:on gso:on tso:on lro:off rx:on tx:on; do
+            ethtool -K "$iface" "${feat%%:*}" "${feat##*:}" 2>/dev/null || true
+        done
+    fi
+
+    if command -v tc >/dev/null 2>&1; then
+        tc qdisc replace dev "$iface" root fq limit 65536 flow_limit 512 buckets 16384 orphan_mask 16383 2>/dev/null || \
+            tc qdisc replace dev "$iface" root fq 2>/dev/null || true
+    fi
+
+    local cpus mask total_flows=65536 queues flow_cnt rx
+    cpus=$(nproc 2>/dev/null || echo 1)
+    mask=$(build_rps_mask "$cpus")
+    sysctl -w net.core.rps_sock_flow_entries="$total_flows" >/dev/null 2>&1 || true
+
+    queues=$(find "/sys/class/net/${iface}/queues" -maxdepth 1 -name 'rx-*' 2>/dev/null | wc -l)
+    if (( queues > 0 )); then
+        flow_cnt=$(( total_flows / queues ))
+        for rx in /sys/class/net/"$iface"/queues/rx-*; do
+            [[ -d "$rx" ]] || continue
+            echo "$mask" > "$rx/rps_cpus" 2>/dev/null || true
+            echo "$flow_cnt" > "$rx/rps_flow_cnt" 2>/dev/null || true
+        done
+    fi
+
+    if command -v systemctl >/dev/null 2>&1 && systemctl list-unit-files irqbalance.service >/dev/null 2>&1; then
+        systemctl enable --now irqbalance >/dev/null 2>&1 || true
+    fi
+}
+
+apply_tunnel_iface_tuning() {
+    local id="$1" proto="$2" extra="$3"
+    local dev="neco-${id}"
+    ip link show "$dev" >/dev/null 2>&1 || return 0
+
+    if [[ "$proto" == "gre" || "$proto" == "gre-fou" || "$proto" == "icmp" ]]; then
+        local def_m="" max_m=1500 m
+        case "$proto" in
+            gre-fou) def_m=1360 ;;
+            icmp)    def_m=1300; max_m=1460 ;;
+        esac
+        m=$(get_extra_val "$extra" mtu "$def_m")
+        if [[ "$m" =~ ^[0-9]+$ ]] && (( m >= 576 && m <= max_m )); then
+            ip link set dev "$dev" mtu "$m" 2>/dev/null || true
+        fi
+    fi
+
+    ip link set dev "$dev" txqueuelen 10000 2>/dev/null || true
+
+    if command -v tc >/dev/null 2>&1; then
+        tc qdisc replace dev "$dev" root fq limit 65536 flow_limit 512 buckets 16384 orphan_mask 16383 2>/dev/null || \
+            tc qdisc replace dev "$dev" root fq 2>/dev/null || true
+    fi
+
+    local cpus mask total_flows=65536 rx
+    cpus=$(nproc 2>/dev/null || echo 1)
+    mask=$(build_rps_mask "$cpus")
+    for rx in /sys/class/net/"$dev"/queues/rx-*; do
+        [[ -d "$rx" ]] || continue
+        echo "$mask" > "$rx/rps_cpus" 2>/dev/null || true
+        echo "$total_flows" > "$rx/rps_flow_cnt" 2>/dev/null || true
+    done
+}
+
+apply_all_tunnel_tuning_hooks() {
+    if [[ -f "$CONFIG_FILE" ]]; then
+        local _id _dir _proto _role _peer _tport _ports _ssh _tok _extra
+        while IFS='|' read -r _id _dir _proto _role _peer _tport _ports _ssh _tok _extra; do
+            [[ -z "$_id" || "$_id" == \#* ]] && continue
+            apply_tunnel_iface_tuning "$_id" "$_proto" "$_extra"
+        done < "$CONFIG_FILE"
+    fi
+    apply_nic_10g_tuning
+    [[ -f "$SYSCTL_10G_FILE" ]] && sysctl -p "$SYSCTL_10G_FILE" >/dev/null 2>&1 || true
+}
+
+apply_service_limits_dropins() {
+    local svc_path svc_name
+    for svc_path in /etc/systemd/system/x-ui.service /etc/systemd/system/xray.service /etc/systemd/system/neco-*.service /lib/systemd/system/x-ui.service /lib/systemd/system/xray.service; do
+        [[ -f "$svc_path" ]] || continue
+        svc_name=$(basename "$svc_path")
+        [[ "$svc_name" == "neco-nic-tune.service" ]] && continue
+        mkdir -p "/etc/systemd/system/${svc_name}.d"
+        cat << 'LIMEOF' > "/etc/systemd/system/${svc_name}.d/99-neco-limits.conf"
+[Service]
+LimitNOFILE=1048576
+TasksMax=65536
+LIMEOF
+    done
+    systemctl daemon-reload 2>/dev/null || true
+}
+
+has_raw_notrack_for_tunnel() {
+    local id="$1" chain
+    for chain in PREROUTING OUTPUT; do
+        if iptables -t raw -L "$chain" -n 2>/dev/null | grep -Fq "/* neco-notrack-${id} */"; then
+            return 0
+        fi
+    done
+    return 1
+}
+
+remove_raw_notrack_for_tunnel() {
+    local id="$1" chain ln
+    for chain in PREROUTING OUTPUT; do
+        while read -r ln; do
+            [[ "$ln" =~ ^[0-9]+$ ]] && iptables -t raw -D "$chain" "$ln" 2>/dev/null || true
+        done < <(iptables -t raw -L "$chain" --line-numbers -n 2>/dev/null \
+            | awk -v tag="neco-notrack-${id}" 'index($0, "/* " tag " */"){print $1}' \
+            | sort -rn)
+    done
+}
+
+apply_raw_notrack_for_tunnel() {
+    local id="$1" dir="$2" proto="$3" role="$4" peer="$5" tport="$6"
+    [[ "$dir" == "direct" ]] || return 0
+    [[ "$proto" == "gre" || "$proto" == "gre-fou" ]] || return 0
+    local cur_ir="${peer%,*}" cur_fo="${peer#*,}" remote_ip=""
+    [[ "$role" == "iran" ]] && remote_ip="$cur_fo" || remote_ip="$cur_ir"
+    [[ -n "$remote_ip" && "$remote_ip" != "any" ]] || return 0
+
+    remove_raw_notrack_for_tunnel "$id"
+    if [[ "$proto" == "gre" ]]; then
+        iptables -t raw -A PREROUTING -s "$remote_ip" -p gre -m comment --comment "neco-notrack-${id}" -j CT --notrack 2>/dev/null || true
+        iptables -t raw -A OUTPUT -d "$remote_ip" -p gre -m comment --comment "neco-notrack-${id}" -j CT --notrack 2>/dev/null || true
+    elif [[ "$proto" == "gre-fou" && "$tport" =~ ^[0-9]+$ && "$tport" -gt 0 ]]; then
+        iptables -t raw -A PREROUTING -s "$remote_ip" -p udp --dport "$tport" -m comment --comment "neco-notrack-${id}" -j CT --notrack 2>/dev/null || true
+        iptables -t raw -A PREROUTING -s "$remote_ip" -p udp --sport "$tport" -m comment --comment "neco-notrack-${id}" -j CT --notrack 2>/dev/null || true
+        iptables -t raw -A OUTPUT -d "$remote_ip" -p udp --dport "$tport" -m comment --comment "neco-notrack-${id}" -j CT --notrack 2>/dev/null || true
+        iptables -t raw -A OUTPUT -d "$remote_ip" -p udp --sport "$tport" -m comment --comment "neco-notrack-${id}" -j CT --notrack 2>/dev/null || true
+    fi
+}
+
+# ───────── Firewall & Runtime Management ─────────
 
 get_protected_ssh_ports() {
     local user_ssh="${1:-22}" active_ssh=""
@@ -164,7 +423,9 @@ flush_peer_conntrack() {
     if command -v conntrack >/dev/null 2>&1; then
         [[ -n "$ip1" && "$ip1" != "any" ]] && { conntrack -D -s "$ip1" >/dev/null 2>&1 || true; conntrack -D -d "$ip1" >/dev/null 2>&1 || true; }
         [[ -n "$ip2" && "$ip2" != "any" ]] && { conntrack -D -s "$ip2" >/dev/null 2>&1 || true; conntrack -D -d "$ip2" >/dev/null 2>&1 || true; }
-        conntrack -D -p gre >/dev/null 2>&1 || true
+        if [[ ( -z "$ip1" || "$ip1" == "any" ) && ( -z "$ip2" || "$ip2" == "any" ) ]]; then
+            conntrack -D -p gre >/dev/null 2>&1 || true
+        fi
     fi
 }
 
@@ -186,7 +447,8 @@ stop_tunnel_runtime() {
     delete_rules_by_tag "neco-tun-${id}" "exact"
 
     local TUN_NAME="neco-${id}"
-    local octet=$(get_subnet_octet "$id")
+    local octet
+    octet=$(get_subnet_octet "$id")
     local FOREIGN_TUN_IP="132.168.${octet}.1"
     local TABLE_ID=$((1000 + id))
     local PORT_FILE="/run/neco-fou-${id}.port"
@@ -195,7 +457,8 @@ stop_tunnel_runtime() {
     ip tunnel del "$TUN_NAME" 2>/dev/null || true
 
     if [[ -f "$PORT_FILE" ]]; then
-        local gp=$(cat "$PORT_FILE" 2>/dev/null)
+        local gp
+        gp=$(cat "$PORT_FILE" 2>/dev/null)
         rm -f "$PORT_FILE"
         [[ -n "$gp" ]] && ip fou del port "$gp" 2>/dev/null || true
     fi
@@ -298,8 +561,6 @@ rebuild_nat() {
             done < "$CONFIG_FILE"
         fi
     fi
-
-    [[ -f "$RATIO_CONF" ]] && apply_ratio_firewall
 }
 
 apply_single_tunnel() {
@@ -334,6 +595,7 @@ Type=oneshot
 ExecStart=$BIN_PATH --restore
 RemainAfterExit=yes
 KillMode=process
+LimitNOFILE=1048576
 [Install]
 WantedBy=multi-user.target
 EOT
