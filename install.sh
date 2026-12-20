@@ -34,7 +34,7 @@ fetch_file() {
     fi
 }
 
-echo "[*] Fetching modular scripts..."
+echo "[*] Fetching modular scripts & engines..."
 fetch_file "bin/neco-gre"
 fetch_file "lib/common.sh"
 fetch_file "lib/direct.sh"
@@ -42,17 +42,27 @@ fetch_file "lib/reverse.sh"
 fetch_file "lib/ratio.sh"
 fetch_file "engines/neco-tcp.c"
 fetch_file "engines/neco-kcp.c"
+fetch_file "engines/neco-stealth.c"
+fetch_file "engines/neco-icmp.c"
 fetch_file "engines/neco-ratio.py"
 
 chmod +x "$APP_DIR/bin/neco-gre" "$APP_DIR/engines/neco-ratio.py"
 ln -sf "$APP_DIR/bin/neco-gre" /usr/local/bin/neco-gre
 ln -sf "$APP_DIR/engines/neco-ratio.py" /usr/local/sbin/neco-ratio.py
 
-echo "[*] Compiling neco-tcp (Reverse TCP-MUX & WS-MUX)..."
+echo "[*] Compiling neco-tcp (TCP-MUX & WS-MUX)..."
 gcc -O2 -Wall "$APP_DIR/engines/neco-tcp.c" -o /usr/local/sbin/neco-tcp
 chmod +x /usr/local/sbin/neco-tcp
 
-echo "[*] Fetching tiny ikcp core and compiling neco-kcp (Reverse UDP over KCP)..."
+echo "[*] Compiling neco-stealth (TCP-POOL & TCP-STEALTH)..."
+gcc -O2 -Wall "$APP_DIR/engines/neco-stealth.c" -o /usr/local/sbin/neco-stealth
+chmod +x /usr/local/sbin/neco-stealth
+
+echo "[*] Compiling neco-icmp (Direct ICMP Layer-3)..."
+gcc -O2 -Wall "$APP_DIR/engines/neco-icmp.c" -o /usr/local/sbin/neco-icmp
+chmod +x /usr/local/sbin/neco-icmp
+
+echo "[*] Compiling neco-kcp (Reverse UDP over KCP)..."
 if [[ ! -f "$APP_DIR/engines/ikcp.h" || ! -f "$APP_DIR/engines/ikcp.c" ]]; then
     curl -fsSL "https://raw.githubusercontent.com/skywind3000/kcp/master/ikcp.h" -o "$APP_DIR/engines/ikcp.h"
     curl -fsSL "https://raw.githubusercontent.com/skywind3000/kcp/master/ikcp.c" -o "$APP_DIR/engines/ikcp.c"
