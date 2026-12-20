@@ -23,6 +23,16 @@ if ! command -v gcc >/dev/null 2>&1 || ! command -v ethtool >/dev/null 2>&1 || !
     fi
 fi
 
+# Cleanup legacy fake-upload (ratio) files if present
+systemctl disable --now neco-ratio.service 2>/dev/null || true
+rm -f /etc/systemd/system/neco-ratio.service \
+      /etc/neco-gre/ratio.conf \
+      /run/neco-ratio.stats \
+      /usr/local/sbin/neco-ratio.py \
+      "$APP_DIR/lib/ratio.sh" \
+      "$APP_DIR/engines/neco-ratio.py"
+systemctl daemon-reload 2>/dev/null || true
+
 mkdir -p "$APP_DIR"/{bin,lib,engines} /etc/neco-gre /etc/sysctl.d /usr/local/sbin /usr/local/bin
 
 fetch_file() {
@@ -39,16 +49,13 @@ fetch_file "bin/neco-gre"
 fetch_file "lib/common.sh"
 fetch_file "lib/direct.sh"
 fetch_file "lib/reverse.sh"
-fetch_file "lib/ratio.sh"
 fetch_file "engines/neco-tcp.c"
 fetch_file "engines/neco-kcp.c"
 fetch_file "engines/neco-stealth.c"
 fetch_file "engines/neco-icmp.c"
-fetch_file "engines/neco-ratio.py"
 
-chmod +x "$APP_DIR/bin/neco-gre" "$APP_DIR/engines/neco-ratio.py"
+chmod +x "$APP_DIR/bin/neco-gre"
 ln -sf "$APP_DIR/bin/neco-gre" /usr/local/bin/neco-gre
-ln -sf "$APP_DIR/engines/neco-ratio.py" /usr/local/sbin/neco-ratio.py
 
 echo "[*] Compiling neco-tcp (TCP-MUX & WS-MUX)..."
 gcc -O2 -Wall "$APP_DIR/engines/neco-tcp.c" -o /usr/local/sbin/neco-tcp
