@@ -59,7 +59,7 @@ static int open_tun(const char *name) {
     snprintf(ifr.ifr_name, IFNAMSIZ, "%s", name);
     if (ioctl(fd, TUNSETIFF, &ifr) < 0) { close(fd); return -1; }
     int fl = fcntl(fd, F_GETFL, 0);
-    fcntl(fd, F_SETFL, fl | O_NONBLOCK);
+    if (fl >= 0) fcntl(fd, F_SETFL, fl | O_NONBLOCK);
     return fd;
 }
 
@@ -67,7 +67,7 @@ static void send_icmp_pkt(int rfd, const struct sockaddr_in *dst, uint8_t type,
                           uint16_t id, uint16_t seq, uint8_t flag, uint32_t key,
                           const uint8_t *payload, size_t plen) {
     uint8_t pkt[2048];
-    if (plen > sizeof(pkt) - 16) return;
+    if (plen > sizeof(pkt) - sizeof(struct icmphdr) - 4) return;
     struct icmphdr *ic = (struct icmphdr *)pkt;
     memset(ic, 0, sizeof(*ic));
     ic->type = type;
@@ -99,7 +99,7 @@ int main(int argc, char **argv) {
     uint32_t key = hash32(argv[4]);
     int tid = atoi(argv[5]);
 
-    uint16_t icmp_id = (uint16_t)(((key ^ (uint32_t)tid) & 0xffff) | 0x0100);
+    uint16_t echo_id = (uint16_t)(((key ^ (uint32_t)tid) & 0xffff) | 0x0100);
     uint8_t tx_type = is_iran ? ICMP_ECHO : ICMP_ECHOREPLY;
     uint8_t rx_type = is_iran ? ICMP_ECHOREPLY : ICMP_ECHO;
 
@@ -125,13 +125,18 @@ int main(int argc, char **argv) {
     signal(SIGINT, on_signal);
 
     int ep = epoll_create1(EPOLL_CLOEXEC);
+    if (ep < 0) { perror("epoll_create1"); close(rfd); close(tfd); return 1; }
     struct epoll_event ev1 = { .events = EPOLLIN, .data.fd = tfd };
     struct epoll_event ev2 = { .events = EPOLLIN, .data.fd = rfd };
-    epoll_ctl(ep, EPOLL_CTL_ADD, tfd, &ev1);
-    epoll_ctl(ep, EPOLL_CTL_ADD, rfd, &ev2);
+    if (epoll_ctl(ep, EPOLL_CTL_ADD, tfd, &ev1) < 0 ||
+        epoll_ctl(ep, EPOLL_CTL_ADD, rfd, &ev2) < 0) {
+        perror("epoll_ctl");
+        close(ep); close(rfd); close(tfd);
+        return 1;
+    }
 
     printf("[OK] neco-icmp %s active on %s <-> %s (id=0x%04x, mark=0x%x)\n",
-           is_iran ? "IRAN" : "FOREIGN", tun_name, remote_ip, icmp_id, mark);
+           is_iran ? "IRAN" : "FOREIGN", tun_name, remote_ip, echo_id, mark);
     fflush(stdout);
 
     uint16_t tx_seq = 1, last_rx_seq = 1;
@@ -141,10 +146,11 @@ int main(int argc, char **argv) {
 
     while (g_running) {
         int nfds = epoll_wait(ep, events, 32, 1000);
+        if (nfds < 0 && errno == EINTR) continue;
         time_t now = time(NULL);
 
         if (is_iran && (now - last_tx) >= 3) {
-            send_icmp_pkt(rfd, &dst, tx_type, icmp_id, tx_seq++, FL_PING, key, NULL, 0);
+            send_icmp_pkt(rfd, &dst, tx_type, echo_id, tx_seq++, FL_PING, key, NULL, 0);
             last_tx = now;
         }
         if (nfds <= 0) continue;
@@ -154,9 +160,12 @@ int main(int argc, char **argv) {
             if (fd == tfd) {
                 while (1) {
                     ssize_t n = read(tfd, buf, sizeof(buf));
-                    if (n <= 0) break;
+                    if (n <= 0) {
+                        if (n < 0 && errno == EINTR) continue;
+                        break;
+                    }
                     uint16_t seq = is_iran ? tx_seq++ : last_rx_seq;
-                    send_icmp_pkt(rfd, &dst, tx_type, icmp_id, seq, FL_DATA, key, buf, (size_t)n);
+                    send_icmp_pkt(rfd, &dst, tx_type, echo_id, seq, FL_DATA, key, buf, (size_t)n);
                     last_tx = now;
                 }
             } else if (fd == rfd) {
@@ -164,16 +173,20 @@ int main(int argc, char **argv) {
                     struct sockaddr_in src;
                     socklen_t slen = sizeof(src);
                     ssize_t n = recvfrom(rfd, buf, sizeof(buf), 0, (struct sockaddr *)&src, &slen);
-                    if (n <= 0) break;
+                    if (n <= 0) {
+                        if (n < 0 && errno == EINTR) continue;
+                        break;
+                    }
                     if (src.sin_addr.s_addr != dst.sin_addr.s_addr) continue;
                     if (n < (ssize_t)(sizeof(struct iphdr) + sizeof(struct icmphdr) + 4)) continue;
 
                     struct iphdr *iph = (struct iphdr *)buf;
+                    if (iph->ihl < 5) continue;
                     size_t ihl = (size_t)iph->ihl * 4;
                     if ((size_t)n < ihl + sizeof(struct icmphdr) + 4) continue;
 
                     struct icmphdr *ic = (struct icmphdr *)(buf + ihl);
-                    if (ic->type != rx_type || ntohs(ic->un.echo.id) != icmp_id) continue;
+                    if (ic->type != rx_type || ntohs(ic->un.echo.id) != echo_id) continue;
 
                     uint8_t *body = buf + ihl + sizeof(struct icmphdr);
                     size_t blen = (size_t)n - ihl - sizeof(struct icmphdr);
