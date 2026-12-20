@@ -5,15 +5,19 @@ wizard_add_reverse() {
     echo ""
     echo -e "  ${BOLD}2) Reverse Protocol:${RESET}"
     echo -e "     ${DIM}انتخاب پروتکل ریورس (خارج به ایران وصل می‌شود)${RESET}"
-    echo -e "   ${GREEN}${BOLD}1${RESET} ▸ ${BOLD}TCP-MUX${RESET}  ${DIM}• کمترین پینگ و سربار، بهینه با BBR + ضد Bufferbloat${RESET}"
-    echo -e "   ${CYAN}${BOLD}2${RESET} ▸ ${BOLD}WS-MUX${RESET}   ${DIM}• مالتی‌پلکس روی WebSocket (دارای Host و Path دلخواه)${RESET}"
-    echo -e "   ${YELLOW}${BOLD}3${RESET} ▸ ${BOLD}KCP-MUX${RESET}  ${DIM}• ریورس UDP over KCP (عالی برای مسیرهای دارای پکت‌لاست)${RESET}"
-    read -p "  Select [1-3, default: 1]: " RP_OPT
-    local PROTO="tcpmux"
+    echo -e "   ${GREEN}${BOLD}1${RESET} ▸ ${BOLD}TCP-MUX${RESET}     ${DIM}• مالتی‌پلکس سریع با BBR + ضد Bufferbloat${RESET}"
+    echo -e "   ${CYAN}${BOLD}2${RESET} ▸ ${BOLD}WS-MUX${RESET}      ${DIM}• مالتی‌پلکس روی WebSocket با Host و Path دلخواه${RESET}"
+    echo -e "   ${YELLOW}${BOLD}3${RESET} ▸ ${BOLD}KCP-MUX${RESET}     ${DIM}• ریورس UDP over KCP (مقاوم در برابر پکت‌لاست)${RESET}"
+    echo -e "   ${BLUE}${BOLD}4${RESET} ▸ ${BOLD}TCP-POOL${RESET}    ${DIM}• استخر TCP آماده بدون Mux (حذف HoL • پینگ خطی)${RESET}"
+    echo -e "   ${MAGENTA}${BOLD}5${RESET} ▸ ${BOLD}TCP-STEALTH${RESET} ${DIM}• بدون ردپا • رمزنگاری پویا + پدینگ + فریب Nginx 404${RESET}"
+    read -p "  Select [1-5, default: 5]: " RP_OPT
+    local PROTO="stealth"
     case "$RP_OPT" in
+        1) PROTO="tcpmux" ;;
         2) PROTO="wsmux" ;;
         3) PROTO="kcpmux" ;;
-        *) PROTO="tcpmux" ;;
+        4) PROTO="tcppool" ;;
+        *) PROTO="stealth" ;;
     esac
 
     echo ""
@@ -29,6 +33,8 @@ wizard_add_reverse() {
     local DEF_PORT=$((18600 + TUN_ID))
     [[ "$PROTO" == "wsmux" ]] && DEF_PORT=$((18700 + TUN_ID))
     [[ "$PROTO" == "kcpmux" ]] && DEF_PORT=$((18800 + TUN_ID))
+    [[ "$PROTO" == "tcppool" ]] && DEF_PORT=$((18900 + TUN_ID))
+    [[ "$PROTO" == "stealth" ]] && DEF_PORT=8443
 
     local PEER="" TPORT="" PORTS="-" SSH_PORT="22" TOKEN="" EXTRA=""
 
@@ -41,9 +47,9 @@ wizard_add_reverse() {
             echo -e "${RED}  ✗ Invalid port.${RESET}"; return 1
         fi
 
-        echo -e "  ${DIM}پورت‌های کانفیگ کاربران که باید فوروارد شوند (مثال: 443,8443 یا 10000:20000 یا all)${RESET}"
-        read -p "  Config/User Ports [default: 443,8443]: " IN_P
-        PORTS=${IN_P:-443,8443}; PORTS=${PORTS// /}
+        echo -e "  ${DIM}پورت‌های کانفیگ کاربران که باید فوروارد شوند (مثال: 443,2053 یا 10000:20000 یا all)${RESET}"
+        read -p "  Config/User Ports [default: 443]: " IN_P
+        PORTS=${IN_P:-443}; PORTS=${PORTS// /}
         if [[ "$PORTS" == "all" ]]; then
             local det_ssh=$(get_protected_ssh_ports "22" | tail -n1)
             read -p "  SSH Port to protect [default: ${det_ssh}]: " IN_SSH
@@ -59,14 +65,13 @@ wizard_add_reverse() {
 
         if [[ "$PROTO" == "wsmux" ]]; then
             read -p "  WebSocket Path [default: /ws]: " IN_PATH
-            IN_PATH=${IN_PATH:-/ws}
-            EXTRA="path=${IN_PATH}"
+            EXTRA="path=${IN_PATH:-/ws}"
         elif [[ "$PROTO" == "kcpmux" ]]; then
             read -p "  KCP Mode (fast/normal) [default: fast]: " IN_MODE
-            IN_MODE=${IN_MODE:-fast}
             read -p "  KCP MTU [default: 1350]: " IN_MTU
-            IN_MTU=${IN_MTU:-1350}
-            EXTRA="mode=${IN_MODE};mtu=${IN_MTU}"
+            EXTRA="mode=${IN_MODE:-fast};mtu=${IN_MTU:-1350}"
+        elif [[ "$PROTO" == "stealth" ]]; then
+            EXTRA="decoy=nginx404"
         else
             EXTRA="nodelay=1"
         fi
@@ -87,27 +92,25 @@ wizard_add_reverse() {
         TOKEN=${IN_TOK// /}
         [[ -z "$TOKEN" ]] && { echo -e "${RED}  ✗ Token cannot be empty.${RESET}"; return 1; }
 
-        echo -e "  ${DIM}تعداد کانال‌های مالتی‌پلکس مستقل از هسته CPU (پیشنهاد: 8 برای TCP/WS و 4 برای KCP)${RESET}"
-        local def_ch=8
+        local def_ch=8 max_ch=32 lbl="Mux Channels"
         [[ "$PROTO" == "kcpmux" ]] && def_ch=4
-        read -p "  Mux Channels [1-32, default: ${def_ch}]: " IN_CH
+        if [[ "$PROTO" == "tcppool" || "$PROTO" == "stealth" ]]; then
+            def_ch=16; max_ch=64; lbl="Idle Pool Size"
+        fi
+        read -p "  ${lbl} [2-${max_ch}, default: ${def_ch}]: " IN_CH
         IN_CH=${IN_CH:-$def_ch}; IN_CH=${IN_CH// /}
-        if ! [[ "$IN_CH" =~ ^[0-9]+$ ]] || (( IN_CH < 1 || IN_CH > 32 )); then
+        if ! [[ "$IN_CH" =~ ^[0-9]+$ ]] || (( IN_CH < 1 || IN_CH > max_ch )); then
             IN_CH=$def_ch
         fi
 
         if [[ "$PROTO" == "wsmux" ]]; then
             read -p "  WebSocket Host Header [default: ${PEER}]: " IN_HOST
-            IN_HOST=${IN_HOST:-$PEER}
             read -p "  WebSocket Path [default: /ws]: " IN_PATH
-            IN_PATH=${IN_PATH:-/ws}
-            EXTRA="ch=${IN_CH};host=${IN_HOST};path=${IN_PATH}"
+            EXTRA="ch=${IN_CH};host=${IN_HOST:-$PEER};path=${IN_PATH:-/ws}"
         elif [[ "$PROTO" == "kcpmux" ]]; then
             read -p "  KCP Mode (fast/normal) [default: fast]: " IN_MODE
-            IN_MODE=${IN_MODE:-fast}
             read -p "  KCP MTU [default: 1350]: " IN_MTU
-            IN_MTU=${IN_MTU:-1350}
-            EXTRA="ch=${IN_CH};mode=${IN_MODE};mtu=${IN_MTU}"
+            EXTRA="ch=${IN_CH};mode=${IN_MODE:-fast};mtu=${IN_MTU:-1350}"
         else
             EXTRA="ch=${IN_CH}"
         fi
@@ -126,6 +129,7 @@ wizard_add_reverse() {
         echo -e "  ${YELLOW}  │  Port      : ${TPORT}  |  Token: ${TOKEN}${RESET}"
         [[ "$PROTO" == "wsmux" ]] && echo -e "  ${YELLOW}  │  WS Path   : $(get_extra_val "$EXTRA" path /ws)${RESET}"
         [[ "$PROTO" == "kcpmux" ]] && echo -e "  ${YELLOW}  │  KCP Mode  : $(get_extra_val "$EXTRA" mode fast) | MTU: $(get_extra_val "$EXTRA" mtu 1350)${RESET}"
+        [[ "$PROTO" == "stealth" ]] && echo -e "  ${YELLOW}  │  Anti-Probe: Nginx 404 Decoy + Dynamic Keystream${RESET}"
         echo -e "  ${YELLOW}  └─────────────────────────────────────────${RESET}"
     fi
 }
@@ -146,9 +150,8 @@ start_reverse_tunnel() {
         local mode=$(get_extra_val "$extra" mode fast)
         local mtu=$(get_extra_val "$extra" mtu 1350)
         local ch=$(get_extra_val "$extra" ch 4)
-
         if [[ "$role" == "iran" ]]; then
-            echo -e "${CYAN}  [*] Starting Reverse KCP-MUX #${id} (IRAN UDP :${tport} • Entry :${ENTRY_PORT})...${RESET}"
+            echo -e "${CYAN}  [*] Starting Reverse KCP-MUX #${id} (IRAN UDP :${tport})...${RESET}"
             EXEC_CMD="${KCP_BIN} iran ${ENTRY_PORT} ${tport} ${peer} ${token} ${STATS_FILE} ${mode} ${mtu}"
             iptables -I INPUT 1 -p tcp --dport "$ENTRY_PORT" -m comment --comment "$TAG" -j ACCEPT
             if [[ "$peer" != "any" && "$peer" != "0.0.0.0" ]]; then
@@ -164,15 +167,33 @@ start_reverse_tunnel() {
             iptables -I OUTPUT 1 -p udp --dport "$tport" -m comment --comment "$TAG" -j ACCEPT
             iptables -I INPUT 1 -p udp --sport "$tport" -m comment --comment "$TAG" -j ACCEPT
         fi
+    elif [[ "$proto" == "tcppool" || "$proto" == "stealth" ]]; then
+        local smode="pool"; [[ "$proto" == "stealth" ]] && smode="stealth"
+        local psize=$(get_extra_val "$extra" ch 16)
+        if [[ "$role" == "iran" ]]; then
+            echo -e "${CYAN}  [*] Starting Reverse ${proto^^} #${id} (IRAN TCP :${tport})...${RESET}"
+            EXEC_CMD="${STEALTH_BIN} iran ${smode} ${ENTRY_PORT} ${tport} ${peer} ${token} ${STATS_FILE}"
+            iptables -I INPUT 1 -p tcp --dport "$ENTRY_PORT" -m comment --comment "$TAG" -j ACCEPT
+            if [[ "$peer" != "any" && "$peer" != "0.0.0.0" ]]; then
+                iptables -I INPUT 1 -s "$peer" -p tcp --dport "$tport" -m comment --comment "$TAG" -j ACCEPT
+                iptables -I OUTPUT 1 -d "$peer" -p tcp --sport "$tport" -m comment --comment "$TAG" -j ACCEPT
+            else
+                iptables -I INPUT 1 -p tcp --dport "$tport" -m comment --comment "$TAG" -j ACCEPT
+            fi
+            sysctl -w net.ipv4.ip_forward=1 >/dev/null
+        else
+            echo -e "${CYAN}  [*] Starting Reverse ${proto^^} #${id} (FOREIGN pool=${psize} -> ${peer}:${tport})...${RESET}"
+            EXEC_CMD="${STEALTH_BIN} foreign ${smode} ${peer} ${tport} ${token} ${STATS_FILE} ${psize}"
+            iptables -I OUTPUT 1 -p tcp --dport "$tport" -m comment --comment "$TAG" -j ACCEPT
+            iptables -I INPUT 1 -p tcp --sport "$tport" -m comment --comment "$TAG" -j ACCEPT
+        fi
     else
-        local mode_arg="tcp"
-        [[ "$proto" == "wsmux" ]] && mode_arg="ws"
+        local mode_arg="tcp"; [[ "$proto" == "wsmux" ]] && mode_arg="ws"
         local ch=$(get_extra_val "$extra" ch 8)
         local ws_host=$(get_extra_val "$extra" host "$peer")
         local ws_path=$(get_extra_val "$extra" path "/ws")
-
         if [[ "$role" == "iran" ]]; then
-            echo -e "${CYAN}  [*] Starting Reverse ${proto^^} #${id} (IRAN TCP :${tport} • Entry :${ENTRY_PORT})...${RESET}"
+            echo -e "${CYAN}  [*] Starting Reverse ${proto^^} #${id} (IRAN TCP :${tport})...${RESET}"
             EXEC_CMD="${TCP_BIN} iran ${mode_arg} ${ENTRY_PORT} ${tport} ${peer} ${token} ${STATS_FILE} ${ws_path}"
             iptables -I INPUT 1 -p tcp --dport "$ENTRY_PORT" -m comment --comment "$TAG" -j ACCEPT
             if [[ "$peer" != "any" && "$peer" != "0.0.0.0" ]]; then
@@ -232,7 +253,7 @@ test_reverse_tunnel() {
     fi
 
     if [[ -f "$st_f" ]]; then
-        local wrk ac tc ba bb rtt tch
+        local wrk ac tc ba bb rtt tch dh
         wrk=$(awk -F= '$1=="workers"{print $2}' "$st_f")
         ach=$(awk -F= '$1=="active_channels"{print $2}' "$st_f")
         tch=$(awk -F= '$1=="target_channels"{print $2}' "$st_f")
@@ -241,13 +262,15 @@ test_reverse_tunnel() {
         ba=$(awk -F= '$1=="bytes_a2b"{print $2}' "$st_f")
         bb=$(awk -F= '$1=="bytes_b2a"{print $2}' "$st_f")
         rtt=$(awk -F= '$1=="last_rtt_ms"{print $2}' "$st_f")
+        dh=$(awk -F= '$1=="decoy_hits"{print $2}' "$st_f")
         if [[ "$role" == "foreign" ]]; then
-            echo -e "  ${BOLD}Reverse Channels    :${RESET} ${GREEN}${ach:-0}/${tch:-?} open -> ${peer}:${tport}${RESET} ${DIM}(workers: ${wrk:-1})${RESET}"
+            echo -e "  ${BOLD}Ready Channels/Pool :${RESET} ${GREEN}${ach:-0}/${tch:-?} -> ${peer}:${tport}${RESET} ${DIM}(workers: ${wrk:-1})${RESET}"
             [[ -n "$rtt" && "$rtt" != "0.00" ]] && echo -e "  ${BOLD}Live Channel RTT    :${RESET} ${CYAN}${rtt} ms${RESET}"
         else
-            echo -e "  ${BOLD}Reverse Channels    :${RESET} ${GREEN}${ach:-0} connected${RESET} ${DIM}(allow: ${peer})${RESET}"
+            echo -e "  ${BOLD}Ready Channels/Pool :${RESET} ${GREEN}${ach:-0} connected${RESET} ${DIM}(allow: ${peer})${RESET}"
+            [[ "$proto" == "stealth" && -n "$dh" ]] && echo -e "  ${BOLD}Probes Deflected    :${RESET} ${MAGENTA}${dh} (Nginx 404 Decoy)${RESET}"
         fi
-        echo -e "  ${BOLD}Multiplexed Streams :${RESET} Active ${YELLOW}${ac:-0}${RESET} ${DIM}• Total: ${tc:-0}${RESET}"
+        echo -e "  ${BOLD}Active User Conns   :${RESET} ${YELLOW}${ac:-0}${RESET} ${DIM}• Total: ${tc:-0}${RESET}"
         echo -e "  ${BOLD}Relayed Traffic     :${RESET} Up $(human_bytes "${ba:-0}") / Down $(human_bytes "${bb:-0}")"
     fi
 
@@ -256,6 +279,9 @@ test_reverse_tunnel() {
         local res="FAIL"
         if [[ "$proto" == "kcpmux" ]]; then
             res=$("$KCP_BIN" ping "$peer" "$tport" "$token" 2>/dev/null || echo "FAIL")
+        elif [[ "$proto" == "tcppool" || "$proto" == "stealth" ]]; then
+            local sm="pool"; [[ "$proto" == "stealth" ]] && sm="stealth"
+            res=$("$STEALTH_BIN" ping "$sm" "$peer" "$tport" "$token" 2>/dev/null || echo "FAIL")
         else
             local mode_arg="tcp"; [[ "$proto" == "wsmux" ]] && mode_arg="ws"
             local ws_host=$(get_extra_val "$extra" host "$peer")
@@ -271,7 +297,7 @@ test_reverse_tunnel() {
     else
         echo ""
         if (( ${ach:-0} > 0 )); then
-            echo -e "  ${GREEN}${BOLD}✓ IRAN Listener is CONNECTED! (${ach} channels active)${RESET}"
+            echo -e "  ${GREEN}${BOLD}✓ IRAN Listener is CONNECTED! (${ach} channels/pool sockets active)${RESET}"
         else
             echo -e "  ${YELLOW}${BOLD}! IRAN Listener is UP on :${tport}, waiting for FOREIGN to connect...${RESET}"
         fi
