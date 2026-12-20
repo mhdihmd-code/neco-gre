@@ -33,11 +33,16 @@ wizard_add_direct() {
     local TUN_ID="$1"
     echo ""
     echo -e "  ${BOLD}2) Direct Protocol (Layer 3):${RESET}"
-    echo -e "   ${YELLOW}${BOLD}1${RESET} ▸ ${BOLD}GRE-FOU${RESET}   ${DIM}• GRE over UDP با encap-csum و nopmtudisc و MTU 1360${RESET}"
-    echo -e "   ${CYAN}${BOLD}2${RESET} ▸ ${BOLD}Plain GRE${RESET} ${DIM}• تانل GRE استاندارد روی پروتکل 47${RESET}"
-    read -p "  Select [1-2, default: 1]: " DP_OPT
+    echo -e "   ${YELLOW}${BOLD}1${RESET} ▸ ${BOLD}GRE-FOU${RESET}     ${DIM}• GRE over UDP با encap-csum و MTU 1360${RESET}"
+    echo -e "   ${CYAN}${BOLD}2${RESET} ▸ ${BOLD}Plain GRE${RESET}   ${DIM}• تانل GRE استاندارد روی پروتکل 47${RESET}"
+    echo -e "   ${GREEN}${BOLD}3${RESET} ▸ ${BOLD}Direct ICMP${RESET} ${DIM}• تانل لایه ۳ داخل پکت Ping (عبور از فایروال‌های سخت‌گیر)${RESET}"
+    read -p "  Select [1-3, default: 1]: " DP_OPT
     local PROTO="gre-fou"
-    [[ "$DP_OPT" == "2" ]] && PROTO="gre"
+    case "$DP_OPT" in
+        2) PROTO="gre" ;;
+        3) PROTO="icmp" ;;
+        *) PROTO="gre-fou" ;;
+    esac
 
     echo ""
     echo -e "  ${BOLD}3) Server Role:${RESET}"
@@ -62,8 +67,12 @@ wizard_add_direct() {
         read -p "  FOU UDP Port [default: ${def_udp}]: " IN_UDP
         TPORT=${IN_UDP:-$def_udp}; TPORT=${TPORT// /}
         read -p "  Interface MTU [default: 1360]: " IN_MTU
-        IN_MTU=${IN_MTU:-1360}
-        EXTRA="mtu=${IN_MTU}"
+        EXTRA="mtu=${IN_MTU:-1360}"
+    elif [[ "$PROTO" == "icmp" ]]; then
+        local def_key=$(gen_token "$TUN_ID")
+        read -p "  ICMP Obfuscation Key (same on both servers) [default: ${def_key}]: " IN_KEY
+        read -p "  Interface MTU [default: 1300]: " IN_MTU
+        EXTRA="key=${IN_KEY:-$def_key};mtu=${IN_MTU:-1300}"
     fi
 
     echo ""
@@ -92,6 +101,9 @@ wizard_add_direct() {
     rebuild_nat
     setup_persistence
     echo -e "${GREEN}${BOLD}  ✓ Direct ${PROTO^^} tunnel neco-${TUN_ID} is ACTIVE!${RESET}"
+    if [[ "$PROTO" == "icmp" ]]; then
+        echo -e "  ${YELLOW}  نکته: روی سرور مقابل هم دقیقاً همین ICMP Key ($(get_extra_val "$EXTRA" key)) را وارد کنید${RESET}"
+    fi
 }
 
 start_direct_tunnel() {
@@ -106,7 +118,64 @@ start_direct_tunnel() {
     stop_tunnel_runtime "$id"
     flush_peer_conntrack "$IP_IRAN" "$IP_FOREIGN"
 
-    if [[ "$proto" == "gre" ]]; then
+    if [[ "$proto" == "icmp" ]]; then
+        local ikey=$(get_extra_val "$extra" key "neco${id}")
+        local mtu=$(get_extra_val "$extra" mtu 1300)
+        local REMOTE_PUB="$IP_FOREIGN" LOCAL_TUN_IP="$IRAN_TUN_IP"
+        [[ "$role" == "foreign" ]] && { REMOTE_PUB="$IP_IRAN"; LOCAL_TUN_IP="$FOREIGN_TUN_IP"; }
+        local SVC_NAME="neco-icmp-${id}.service"
+        local SVC_FILE="/etc/systemd/system/${SVC_NAME}"
+        local MARK_HEX=$(printf '0x%x' $((0x1c00 + id)))
+
+        echo -e "${CYAN}  [*] Starting Direct ICMP #${id} (${TUN_NAME} <-> ${REMOTE_PUB} • MTU ${mtu})...${RESET}"
+
+        cat <<EOT > "$SVC_FILE"
+[Unit]
+Description=Neco Direct ICMP Layer-3 Tunnel #${id}
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=${ICMP_BIN} ${role} ${TUN_NAME} ${REMOTE_PUB} ${ikey} ${id}
+Restart=always
+RestartSec=2
+Nice=-5
+
+[Install]
+WantedBy=multi-user.target
+EOT
+        systemctl daemon-reload >/dev/null 2>&1
+        systemctl enable "$SVC_NAME" >/dev/null 2>&1
+        systemctl restart "$SVC_NAME" >/dev/null 2>&1
+
+        local tries=0
+        while ! ip link show "$TUN_NAME" >/dev/null 2>&1 && (( tries < 15 )); do
+            sleep 0.2; tries=$((tries + 1))
+        done
+        if ! ip link show "$TUN_NAME" >/dev/null 2>&1; then
+            echo -e "${RED}  ✗ ${SVC_NAME} failed to create ${TUN_NAME}.${RESET}"
+            journalctl -u "$SVC_NAME" -n 5 --no-pager 2>/dev/null || true
+            return 1
+        fi
+
+        ip link set "$TUN_NAME" mtu "$mtu" txqueuelen 1000 up
+        ip addr replace "${LOCAL_TUN_IP}/30" dev "$TUN_NAME"
+        sysctl -w net.ipv4.conf.all.rp_filter=0 >/dev/null
+        sysctl -w "net.ipv4.conf.${TUN_NAME}.rp_filter=0" >/dev/null
+        [[ "$role" == "iran" ]] && sysctl -w net.ipv4.ip_forward=1 >/dev/null
+
+        iptables -I INPUT 1 -s "$REMOTE_PUB" -p icmp -m comment --comment "$TAG" -j ACCEPT
+        iptables -I OUTPUT 1 -d "$REMOTE_PUB" -p icmp -m mark --mark "$MARK_HEX" -m comment --comment "$TAG" -j ACCEPT
+        if [[ "$role" == "foreign" ]]; then
+            # Block duplicate kernel Echo Replies to IRAN while allowing our marked ICMP engine
+            iptables -I OUTPUT 2 -d "$REMOTE_PUB" -p icmp --icmp-type echo-reply -m mark ! --mark "$MARK_HEX" -m comment --comment "$TAG" -j DROP
+        fi
+        iptables -I FORWARD 1 -i "$TUN_NAME" -m comment --comment "$TAG" -j ACCEPT
+        iptables -I FORWARD 1 -o "$TUN_NAME" -m comment --comment "$TAG" -j ACCEPT
+        add_tcpmss_rules "$TUN_NAME" "$TAG" "$((mtu - 40))"
+
+    elif [[ "$proto" == "gre" ]]; then
         if [[ "$role" == "iran" ]]; then
             echo -e "${CYAN}  [*] Starting IRAN Plain GRE (${TUN_NAME})...${RESET}"
             ip tunnel add "$TUN_NAME" mode gre local "$IP_IRAN" remote "$IP_FOREIGN" key "$GRE_KEY" ttl 255
