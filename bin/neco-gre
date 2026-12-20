@@ -6,6 +6,192 @@ source "$APP_DIR/lib/ratio.sh"
 source "$APP_DIR/lib/direct.sh"
 source "$APP_DIR/lib/reverse.sh"
 
+# ───────── Helpers ─────────
+
+sanitize_field() {
+    local v="$1"
+    v="${v//|/}"
+    echo "${v// /}"
+}
+
+set_extra_val() {
+    local extra="$1" key="$2" val="$3"
+    awk -v s="$extra" -v k="$key" -v v="$val" 'BEGIN{
+        n = split(s, a, ";");
+        found = 0;
+        out = "";
+        for (i = 1; i <= n; i++) {
+            if (a[i] == "") continue;
+            p = index(a[i], "=");
+            if (p > 0 && substr(a[i], 1, p - 1) == k) {
+                if (v != "") {
+                    item = k "=" v;
+                    out = (out == "" ? item : out ";" item);
+                }
+                found = 1;
+            } else {
+                out = (out == "" ? a[i] : out ";" a[i]);
+            }
+        }
+        if (!found && v != "") {
+            item = k "=" v;
+            out = (out == "" ? item : out ";" item);
+        }
+        print out;
+    }'
+}
+
+get_default_ch() {
+    case "$1" in
+        tcppool|stealth) echo 16 ;;
+        kcpmux) echo 4 ;;
+        *) echo 8 ;;
+    esac
+}
+
+get_default_mtu() {
+    case "$1" in
+        kcpmux) echo 1350 ;;
+        gre-fou) echo 1360 ;;
+        icmp) echo 1300 ;;
+        *) echo "" ;;
+    esac
+}
+
+valid_ports_spec() {
+    local spec="${1// /}"
+    [[ "$spec" == "all" ]] && return 0
+    [[ -z "$spec" ]] && return 1
+    local arr item a b
+    IFS=',' read -ra arr <<< "$spec"
+    for item in "${arr[@]}"; do
+        if [[ "$item" =~ ^[0-9]+$ ]]; then
+            (( item >= 1 && item <= 65535 )) || return 1
+        elif [[ "$item" =~ ^([0-9]+):([0-9]+)$ ]]; then
+            a="${BASH_REMATCH[1]}"
+            b="${BASH_REMATCH[2]}"
+            (( a >= 1 && a <= 65535 && b >= 1 && b <= 65535 && a <= b )) || return 1
+        else
+            return 1
+        fi
+    done
+    return 0
+}
+
+save_tunnel_row() {
+    local tid="$1" ndir="$2" nproto="$3" nrole="$4" npeer="$5" ntport="$6" nports="$7" nssh="$8" ntok="$9" nextra="${10}"
+    local tmp
+    tmp=$(mktemp) || return 1
+    local found=0 raw_line
+    while IFS= read -r raw_line || [[ -n "$raw_line" ]]; do
+        [[ -z "$raw_line" ]] && continue
+        if [[ "$raw_line" == \#* ]]; then
+            printf '%s\n' "$raw_line" >> "$tmp"
+            continue
+        fi
+        if [[ "${raw_line%%|*}" == "$tid" ]]; then
+            printf '%s|%s|%s|%s|%s|%s|%s|%s|%s|%s\n' \
+                "$tid" "$ndir" "$nproto" "$nrole" "$npeer" "$ntport" "$nports" "$nssh" "$ntok" "$nextra" >> "$tmp"
+            found=1
+        else
+            printf '%s\n' "$raw_line" >> "$tmp"
+        fi
+    done < "$CONFIG_FILE"
+    if [[ "$found" == "0" ]]; then
+        printf '%s|%s|%s|%s|%s|%s|%s|%s|%s|%s\n' \
+            "$tid" "$ndir" "$nproto" "$nrole" "$npeer" "$ntport" "$nports" "$nssh" "$ntok" "$nextra" >> "$tmp"
+    fi
+    mv "$tmp" "$CONFIG_FILE"
+}
+
+remove_tunnel_row() {
+    local tid="$1"
+    local tmp
+    tmp=$(mktemp) || return 1
+    awk -F'|' -v id="$tid" '$1 != id' "$CONFIG_FILE" > "$tmp" && mv "$tmp" "$CONFIG_FILE"
+}
+
+apply_gre_mtu_hook() {
+    local id="$1" proto="$2" extra="$3"
+    if [[ "$proto" == "gre" ]]; then
+        local m
+        m=$(get_extra_val "$extra" mtu "")
+        if [[ "$m" =~ ^[0-9]+$ ]] && (( m >= 576 && m <= 1500 )); then
+            ip link set "neco-${id}" mtu "$m" 2>/dev/null || true
+        fi
+    fi
+}
+
+apply_all_gre_mtu_hooks() {
+    local _id _dir _proto _role _peer _tport _ports _ssh _tok _extra
+    while IFS='|' read -r _id _dir _proto _role _peer _tport _ports _ssh _tok _extra; do
+        [[ -z "$_id" || "$_id" == \#* ]] && continue
+        apply_gre_mtu_hook "$_id" "$_proto" "$_extra"
+    done < "$CONFIG_FILE"
+}
+
+apply_tunnel_changes() {
+    local id="$1" dir="$2" proto="$3" role="$4" peer="$5" tport="$6" ports="$7" ssh="$8" tok="$9" extra="${10}"
+    stop_tunnel_runtime "$id"
+    save_tunnel_row "$id" "$dir" "$proto" "$role" "$peer" "$tport" "$ports" "$ssh" "$tok" "$extra"
+    rebuild_nat
+    apply_single_tunnel "$id" "$dir" "$proto" "$role" "$peer" "$tport" "$tok" "$extra"
+    apply_gre_mtu_hook "$id" "$proto" "$extra"
+    rebuild_nat
+}
+
+show_tunnel_card() {
+    local id="$1" dir="$2" proto="$3" role="$4" peer="$5" tport="$6" ports="$7" ssh="$8" tok="$9" extra="${10}"
+    local state_txt="${RED}○ DOWN${RESET}"
+    is_tunnel_active "$id" "$dir" && state_txt="${GREEN}● UP${RESET}"
+    local role_txt="${YELLOW}FOREIGN${RESET}"
+    [[ "$role" == "iran" ]] && role_txt="${CYAN}IRAN${RESET}"
+
+    echo -e "  ${CYAN}╭─${RESET} ${BOLD}Tunnel #${id}${RESET}  ${DIM}|${RESET}  ${MAGENTA}${dir^^}:${proto^^}${RESET}  ${DIM}|${RESET}  ${role_txt}  ${DIM}|${RESET}  ${state_txt}"
+    if [[ "$dir" == "reverse" ]]; then
+        local st_f="/run/neco-rev-${id}.stats" ach="0" ac="0" rtt=""
+        if [[ -f "$st_f" ]]; then
+            ach=$(awk -F= '$1=="active_channels"{print $2}' "$st_f")
+            ac=$(awk -F= '$1=="active_conns"{print $2}' "$st_f")
+            rtt=$(awk -F= '$1=="last_rtt_ms"{print $2}' "$st_f")
+        fi
+        if [[ "$role" == "iran" ]]; then
+            echo -e "  ${CYAN}│${RESET}  ${BOLD}Listen :${RESET} :${tport} (Allow: ${peer})  ${DIM}|  User Ports: ${GREEN}${ports}${RESET}"
+            [[ "$ports" == "all" ]] && echo -e "  ${CYAN}│${RESET}  ${BOLD}SSH    :${RESET} Protected port ${YELLOW}${ssh}${RESET}"
+            echo -e "  ${CYAN}│${RESET}  ${BOLD}Status :${RESET} Channels/Pool ${GREEN}${ach}${RESET}  ${DIM}|  Streams: ${YELLOW}${ac}${DIM}  |  Token: ${tok}${RESET}"
+        else
+            local def_ch tch
+            def_ch=$(get_default_ch "$proto")
+            tch=$(get_extra_val "$extra" ch "$def_ch")
+            echo -e "  ${CYAN}│${RESET}  ${BOLD}Target :${RESET} ${peer}:${tport}  ${DIM}|  Token: ${tok}${RESET}"
+            echo -e "  ${CYAN}│${RESET}  ${BOLD}Status :${RESET} Channels/Pool ${GREEN}${ach}/${tch}${RESET}  ${DIM}|  Streams: ${YELLOW}${ac}${DIM}  |  RTT: ${CYAN}${rtt:-0}ms${RESET}"
+        fi
+        if [[ "$proto" == "wsmux" ]]; then
+            local wh wp
+            wh=$(get_extra_val "$extra" host "$peer")
+            wp=$(get_extra_val "$extra" path "/ws")
+            echo -e "  ${CYAN}│${RESET}  ${BOLD}WS     :${RESET} Path ${CYAN}${wp}${RESET}$([[ "$role" == "foreign" ]] && echo "  ${DIM}|  Host: ${wh}${RESET}")"
+        elif [[ "$proto" == "kcpmux" ]]; then
+            local km kmtu
+            km=$(get_extra_val "$extra" mode "fast")
+            kmtu=$(get_extra_val "$extra" mtu "1350")
+            echo -e "  ${CYAN}│${RESET}  ${BOLD}KCP    :${RESET} Mode ${YELLOW}${km}${RESET}  ${DIM}|  MTU: ${CYAN}${kmtu}${RESET}"
+        fi
+    else
+        local octet dmtu extra_line=""
+        octet=$(get_subnet_octet "$id")
+        dmtu=$(get_extra_val "$extra" mtu "$(get_default_mtu "$proto")")
+        echo -e "  ${CYAN}│${RESET}  ${BOLD}IPs    :${RESET} ${peer/,/ ⇄ }  ${DIM}|  Net: 132.168.${octet}.0/30${RESET}"
+        [[ "$proto" == "gre-fou" ]] && extra_line="UDP Port: ${tport}  |  "
+        [[ "$proto" == "icmp" ]] && extra_line="Key: $(get_extra_val "$extra" key "neco${id}")  |  "
+        echo -e "  ${CYAN}│${RESET}  ${BOLD}Config :${RESET} ${extra_line}Mode ${YELLOW}${tok}${RESET}  ${DIM}|  MTU: ${CYAN}${dmtu:-default}${RESET}"
+        [[ "$role" == "iran" ]] && echo -e "  ${CYAN}│${RESET}  ${BOLD}Ports  :${RESET} ${GREEN}${ports}${RESET}$([[ "$ports" == "all" ]] && echo "  ${DIM}(SSH: ${ssh})${RESET}")"
+    fi
+    echo -e "  ${CYAN}╰────────────────────────────────────────────────${RESET}"
+}
+
+# ───────── Main Actions ─────────
+
 add_tunnel() {
     section_header "Add New Tunnel" "ساخت تانل جدید (انتخاب نوع اتصال Reverse یا Direct)"
     if [[ -s "$CONFIG_FILE" ]]; then
@@ -25,8 +211,8 @@ add_tunnel() {
 
     echo ""
     echo -e "  ${BOLD}Select Tunnel Architecture:${RESET}"
-    echo -e "   ${GREEN}${BOLD}1${RESET} ▸ ${BOLD}Reverse Tunnel${RESET} ${DIM}• TCP-MUX • WS-MUX • KCP-MUX (خارج ➔ ایران)${RESET}"
-    echo -e "   ${YELLOW}${BOLD}2${RESET} ▸ ${BOLD}Direct Tunnel${RESET}  ${DIM}• GRE-FOU • Plain GRE (لایه ۳ مستقیم)${RESET}"
+    echo -e "   ${GREEN}${BOLD}1${RESET} ▸ ${BOLD}Reverse Tunnel${RESET} ${DIM}• TCP-MUX • WS-MUX • KCP • POOL • STEALTH${RESET}"
+    echo -e "   ${YELLOW}${BOLD}2${RESET} ▸ ${BOLD}Direct Tunnel${RESET}  ${DIM}• GRE-FOU • Plain GRE • ICMP${RESET}"
     read -p "  Select [1-2, default: 1]: " ARCH
     case "$ARCH" in
         2) wizard_add_direct "$TUN_ID" ;;
@@ -41,116 +227,573 @@ list_tunnels() {
         return 1
     fi
 
-    local id dir proto role peer tport ports ssh tok extra
+    local id dir proto role peer tport ports ssh tok extra count=0
     while IFS='|' read -r id dir proto role peer tport ports ssh tok extra; do
         [[ -z "$id" || "$id" == \#* ]] && continue
-        local state_txt="${RED}○ DOWN${RESET}"
-        is_tunnel_active "$id" "$dir" && state_txt="${GREEN}● UP${RESET}"
-        local role_txt="${YELLOW}FOREIGN${RESET}"
-        [[ "$role" == "iran" ]] && role_txt="${CYAN}IRAN${RESET}"
-
-        echo -e "  ${CYAN}╭─${RESET} ${BOLD}Tunnel #${id}${RESET}  ${DIM}|${RESET}  ${MAGENTA}${dir^^}:${proto^^}${RESET}  ${DIM}|${RESET}  ${role_txt}  ${DIM}|${RESET}  ${state_txt}"
-        if [[ "$dir" == "reverse" ]]; then
-            local st_f="/run/neco-rev-${id}.stats" ach="0" ac="0" rtt=""
-            if [[ -f "$st_f" ]]; then
-                ach=$(awk -F= '$1=="active_channels"{print $2}' "$st_f")
-                ac=$(awk -F= '$1=="active_conns"{print $2}' "$st_f")
-                rtt=$(awk -F= '$1=="last_rtt_ms"{print $2}' "$st_f")
-            fi
-            if [[ "$role" == "iran" ]]; then
-                echo -e "  ${CYAN}│${RESET}  ${BOLD}Listen :${RESET} :${tport} (Allow: ${peer})  ${DIM}|  User Ports: ${GREEN}${ports}${RESET}"
-                echo -e "  ${CYAN}│${RESET}  ${BOLD}Status :${RESET} Channels ${GREEN}${ach}${RESET}  ${DIM}|  Streams: ${YELLOW}${ac}${DIM}  |  Token: ${tok}${RESET}"
-            else
-                local tch=$(get_extra_val "$extra" ch 8)
-                echo -e "  ${CYAN}│${RESET}  ${BOLD}Target :${RESET} ${peer}:${tport}  ${DIM}|  Token: ${tok}${RESET}"
-                echo -e "  ${CYAN}│${RESET}  ${BOLD}Status :${RESET} Channels ${GREEN}${ach}/${tch}${RESET}  ${DIM}|  Streams: ${YELLOW}${ac}${DIM}  |  RTT: ${CYAN}${rtt:-0}ms${RESET}"
-            fi
-        else
-            local octet=$(get_subnet_octet "$id")
-            echo -e "  ${CYAN}│${RESET}  ${BOLD}IPs    :${RESET} ${peer/,/ ⇄ }  ${DIM}|  Net: 132.168.${octet}.0/30${RESET}"
-            echo -e "  ${CYAN}│${RESET}  ${BOLD}Config :${RESET} Mode ${YELLOW}${tok}${RESET}  ${DIM}|  Port: ${tport}  |  User Ports: ${GREEN}${ports}${RESET}"
-        fi
-        echo -e "  ${CYAN}╰────────────────────────────────────────────────${RESET}"
+        show_tunnel_card "$id" "$dir" "$proto" "$role" "$peer" "$tport" "$ports" "$ssh" "$tok" "$extra"
+        count=$((count + 1))
     done < "$CONFIG_FILE"
+    if (( count == 0 )); then
+        echo -e "${YELLOW}  [!] No tunnels configured yet.${RESET}"
+        return 1
+    fi
     echo ""
     return 0
 }
 
-edit_ports() {
-    list_tunnels || return
-    section_header "Edit User Ports" "ویرایش پورت‌های فوروارد (فقط روی سرور ایران)"
-    read -p "  Enter Tunnel ID: " TID
-    grep -q "^${TID}|" "$CONFIG_FILE" || { echo -e "${RED}  ✗ Not found.${RESET}"; return; }
-    local id dir proto role peer tport ports ssh tok extra
-    IFS='|' read -r id dir proto role peer tport ports ssh tok extra <<< "$(grep "^${TID}|" "$CONFIG_FILE")"
-    [[ "$role" != "iran" ]] && { echo -e "${YELLOW}  [!] Only configurable on IRAN server.${RESET}"; return; }
+# ───────── Manage Tunnel Sub-Actions ─────────
 
-    echo -e "  Current Ports: ${YELLOW}${ports}${RESET} (SSH: ${ssh})"
-    read -p "  New Ports (e.g. 443,8443 or 1000:2000 or all): " NP
-    NP=${NP// /}; [[ -z "$NP" ]] && return
-    if [[ "$NP" == "all" ]]; then
-        read -p "  SSH Port to protect [current: ${ssh}]: " NS; ssh=${NS:-$ssh}
+manage_edit_user_ports() {
+    local id="$1" dir="$2" proto="$3" role="$4" peer="$5" tport="$6" ports="$7" ssh="$8" tok="$9" extra="${10}"
+    if [[ "$role" != "iran" ]]; then
+        echo -e "${YELLOW}  [!] User port forwarding is only configured on the IRAN server.${RESET}"
+        return
     fi
 
-    local TMP=$(mktemp) c_id c_d c_pr c_r c_pe c_tp c_po c_s c_t c_ex
-    while IFS='|' read -r c_id c_d c_pr c_r c_pe c_tp c_po c_s c_t c_ex; do
-        [[ -z "$c_id" ]] && continue
-        if [[ "$c_id" == "$TID" ]]; then
-            echo "${c_id}|${c_d}|${c_pr}|${c_r}|${c_pe}|${c_tp}|${NP}|${ssh}|${c_t}|${c_ex}" >> "$TMP"
-        else
-            echo "${c_id}|${c_d}|${c_pr}|${c_r}|${c_pe}|${c_tp}|${c_po}|${c_s}|${c_t}|${c_ex}" >> "$TMP"
-        fi
-    done < "$CONFIG_FILE"
-    mv "$TMP" "$CONFIG_FILE"
+    echo ""
+    echo -e "  Current Ports: ${GREEN}${ports}${RESET}  ${DIM}|  Protected SSH: ${YELLOW}${ssh}${RESET}"
+    echo -e "   ${CYAN}${BOLD}1${RESET} ▸ Replace Ports  ${DIM}• مثال: 443,8443 یا 10000:20000 یا all${RESET}"
+    echo -e "   ${CYAN}${BOLD}2${RESET} ▸ Add Port(s)    ${DIM}• افزودن پورت یا رنج جدید${RESET}"
+    echo -e "   ${CYAN}${BOLD}3${RESET} ▸ Remove Port(s) ${DIM}• حذف پورت از لیست فعلی${RESET}"
+    echo -e "   ${CYAN}${BOLD}4${RESET} ▸ Edit SSH Port  ${DIM}• تغییر پورت SSH محافظت‌شده${RESET}"
+    echo -e "   ${DIM}${BOLD}0${RESET} ▸ Cancel"
+    read -p "  Select [0-4]: " P_OPT
+
+    local new_ports="$ports" new_ssh="$ssh"
+    case "$P_OPT" in
+        1)
+            read -p "  New Ports: " IN_P
+            IN_P=$(sanitize_field "$IN_P")
+            if ! valid_ports_spec "$IN_P"; then
+                echo -e "${RED}  ✗ Invalid port format.${RESET}"; return
+            fi
+            new_ports="$IN_P"
+            if [[ "$new_ports" == "all" ]]; then
+                read -p "  SSH Port to protect [current: ${ssh}]: " IN_S
+                IN_S=$(sanitize_field "${IN_S:-$ssh}")
+                if [[ "$IN_S" =~ ^[0-9]+$ ]] && (( IN_S >= 1 && IN_S <= 65535 )); then
+                    new_ssh="$IN_S"
+                fi
+            fi
+            ;;
+        2)
+            read -p "  Port(s) to add (comma-separated): " IN_ADD
+            IN_ADD=$(sanitize_field "$IN_ADD")
+            if ! valid_ports_spec "$IN_ADD" || [[ "$IN_ADD" == "all" ]]; then
+                echo -e "${RED}  ✗ Invalid port(s).${RESET}"; return
+            fi
+            if [[ "$ports" == "all" || "$ports" == "-" || -z "$ports" ]]; then
+                new_ports="$IN_ADD"
+            else
+                local cur_arr add_arr merged=() a b dup
+                IFS=',' read -ra cur_arr <<< "$ports"
+                IFS=',' read -ra add_arr <<< "$IN_ADD"
+                merged=("${cur_arr[@]}")
+                for a in "${add_arr[@]}"; do
+                    [[ -z "$a" ]] && continue
+                    dup=0
+                    for b in "${cur_arr[@]}"; do [[ "$a" == "$b" ]] && dup=1; done
+                    [[ "$dup" == "0" ]] && merged+=("$a")
+                done
+                new_ports=$(IFS=','; echo "${merged[*]}")
+            fi
+            ;;
+        3)
+            if [[ "$ports" == "all" || "$ports" == "-" || -z "$ports" ]]; then
+                echo -e "${YELLOW}  [!] Currently set to '${ports}'. Use option 1 to set specific ports.${RESET}"
+                return
+            fi
+            read -p "  Port(s) to remove (comma-separated): " IN_REM
+            IN_REM=$(sanitize_field "$IN_REM")
+            [[ -z "$IN_REM" ]] && return
+            local cur_arr rem_arr updated=() c r drop
+            IFS=',' read -ra cur_arr <<< "$ports"
+            IFS=',' read -ra rem_arr <<< "$IN_REM"
+            for c in "${cur_arr[@]}"; do
+                [[ -z "$c" ]] && continue
+                drop=0
+                for r in "${rem_arr[@]}"; do [[ "$c" == "$r" ]] && drop=1; done
+                [[ "$drop" == "0" ]] && updated+=("$c")
+            done
+            if [[ ${#updated[@]} -eq 0 ]]; then
+                new_ports="all"
+                echo -e "${YELLOW}  [!] All specific ports removed; reverted to 'all' (SSH ${ssh} protected).${RESET}"
+            else
+                new_ports=$(IFS=','; echo "${updated[*]}")
+            fi
+            ;;
+        4)
+            read -p "  New SSH Port [1-65535, current: ${ssh}]: " IN_S
+            IN_S=$(sanitize_field "$IN_S")
+            if ! [[ "$IN_S" =~ ^[0-9]+$ ]] || (( IN_S < 1 || IN_S > 65535 )); then
+                echo -e "${RED}  ✗ Invalid SSH port.${RESET}"; return
+            fi
+            new_ssh="$IN_S"
+            ;;
+        *) return ;;
+    esac
+
+    save_tunnel_row "$id" "$dir" "$proto" "$role" "$peer" "$tport" "$new_ports" "$new_ssh" "$tok" "$extra"
     rebuild_nat
-    echo -e "${GREEN}  ✓ Ports updated -> ${NP}${RESET}"
+    echo -e "${GREEN}  ✓ User ports updated (no tunnel restart needed) -> ${new_ports} (SSH: ${new_ssh})${RESET}"
 }
 
-edit_peer_or_channels() {
-    list_tunnels || return
-    section_header "Edit Peer IP / Channels" "تغییر آدرس سرور مقابل یا تعداد کانال‌های مالتی‌پلکس"
-    read -p "  Enter Tunnel ID: " TID
-    grep -q "^${TID}|" "$CONFIG_FILE" || { echo -e "${RED}  ✗ Not found.${RESET}"; return; }
-    local id dir proto role peer tport ports ssh tok extra
-    IFS='|' read -r id dir proto role peer tport ports ssh tok extra <<< "$(grep "^${TID}|" "$CONFIG_FILE")"
+manage_edit_tunnel_port() {
+    local id="$1" dir="$2" proto="$3" role="$4" peer="$5" tport="$6" ports="$7" ssh="$8" tok="$9" extra="${10}"
+    if [[ "$proto" == "gre" || "$proto" == "icmp" ]]; then
+        echo -e "${YELLOW}  [!] ${proto^^} does not use a TCP/UDP tunnel port.${RESET}"
+        return
+    fi
 
-    read -p "  New Peer/IP [current: ${peer}]: " N_PEER; peer=${N_PEER:-$peer}
-    read -p "  New Tunnel Port [current: ${tport}]: " N_TP; tport=${N_TP:-$tport}
-    if [[ "$dir" == "reverse" && "$role" == "foreign" ]]; then
-        local cur_ch=$(get_extra_val "$extra" ch 8)
-        read -p "  New Mux Channels 1-32 [current: ${cur_ch}]: " N_CH
-        if [[ "$N_CH" =~ ^[0-9]+$ ]] && (( N_CH >= 1 && N_CH <= 32 )); then
-            if [[ "$extra" == *"ch="* ]]; then
-                extra=$(echo "$extra" | sed -E "s/ch=[0-9]+/ch=${N_CH}/")
+    echo ""
+    read -p "  New Tunnel Port [1-65535, current: ${tport}]: " IN_TP
+    IN_TP=$(sanitize_field "$IN_TP")
+    [[ -z "$IN_TP" || "$IN_TP" == "$tport" ]] && { echo -e "${DIM}  No change.${RESET}"; return; }
+    if ! [[ "$IN_TP" =~ ^[0-9]+$ ]] || (( IN_TP < 1 || IN_TP > 65535 )); then
+        echo -e "${RED}  ✗ Invalid port (1-65535).${RESET}"; return
+    fi
+
+    apply_tunnel_changes "$id" "$dir" "$proto" "$role" "$peer" "$IN_TP" "$ports" "$ssh" "$tok" "$extra"
+    echo -e "${GREEN}  ✓ Tunnel #${id} port updated -> ${IN_TP}${RESET}"
+    echo -e "${YELLOW}  نکته: پورت تانل روی سرور مقابل را هم به ${IN_TP} تغییر بده.${RESET}"
+}
+
+manage_edit_protocol() {
+    local id="$1" dir="$2" proto="$3" role="$4" peer="$5" tport="$6" ports="$7" ssh="$8" tok="$9" extra="${10}"
+    echo ""
+    echo -e "  Current: ${MAGENTA}${dir^^}:${proto^^}${RESET}  ${DIM}(Role: ${role^^})${RESET}"
+    echo -e "  ${BOLD}── Reverse (خارج ➔ ایران) ──${RESET}"
+    echo -e "   ${GREEN}${BOLD}1${RESET} ▸ TCP-MUX      ${DIM}• مالتی‌پلکس سریع${RESET}"
+    echo -e "   ${CYAN}${BOLD}2${RESET} ▸ WS-MUX       ${DIM}• مالتی‌پلکس WebSocket${RESET}"
+    echo -e "   ${YELLOW}${BOLD}3${RESET} ▸ KCP-MUX      ${DIM}• ریورس UDP over KCP${RESET}"
+    echo -e "   ${BLUE}${BOLD}4${RESET} ▸ TCP-POOL     ${DIM}• استخر TCP بدون Mux${RESET}"
+    echo -e "   ${MAGENTA}${BOLD}5${RESET} ▸ TCP-STEALTH  ${DIM}• رمزنگاری پویا + Nginx 404${RESET}"
+    echo -e "  ${BOLD}── Direct (لایه ۳ مستقیم) ──${RESET}"
+    echo -e "   ${YELLOW}${BOLD}6${RESET} ▸ GRE-FOU      ${DIM}• GRE over UDP${RESET}"
+    echo -e "   ${CYAN}${BOLD}7${RESET} ▸ Plain GRE    ${DIM}• پروتکل 47${RESET}"
+    echo -e "   ${GREEN}${BOLD}8${RESET} ▸ Direct ICMP  ${DIM}• روی پکت Ping${RESET}"
+    echo -e "   ${DIM}${BOLD}0${RESET} ▸ Cancel"
+    read -p "  Select new protocol [0-8]: " NP_OPT
+
+    local new_dir="" new_proto="" def_port=0
+    case "$NP_OPT" in
+        1) new_dir="reverse"; new_proto="tcpmux";  def_port=$((18600 + id)) ;;
+        2) new_dir="reverse"; new_proto="wsmux";   def_port=$((18700 + id)) ;;
+        3) new_dir="reverse"; new_proto="kcpmux";  def_port=$((18800 + id)) ;;
+        4) new_dir="reverse"; new_proto="tcppool"; def_port=$((18900 + id)) ;;
+        5) new_dir="reverse"; new_proto="stealth"; def_port=8443 ;;
+        6) new_dir="direct";  new_proto="gre-fou"; def_port=$((18500 + id)) ;;
+        7) new_dir="direct";  new_proto="gre";     def_port=0 ;;
+        8) new_dir="direct";  new_proto="icmp";    def_port=0 ;;
+        *) return ;;
+    esac
+
+    local new_peer="$peer" new_tport="$tport" new_ports="$ports" new_ssh="$ssh" new_tok="$tok" new_extra=""
+
+    # Peer handling when crossing reverse <-> direct
+    if [[ "$dir" != "$new_dir" ]]; then
+        if [[ "$new_dir" == "direct" ]]; then
+            local in_ir="" in_fo=""
+            read -p "  IRAN Public IP   : " in_ir
+            read -p "  FOREIGN Public IP: " in_fo
+            in_ir=$(sanitize_field "$in_ir")
+            in_fo=$(sanitize_field "$in_fo")
+            [[ -z "$in_ir" || -z "$in_fo" ]] && { echo -e "${RED}  ✗ IPs cannot be empty.${RESET}"; return; }
+            new_peer="${in_ir},${in_fo}"
+        else
+            local old_ir="${peer%,*}" old_fo="${peer#*,}"
+            if [[ "$role" == "iran" ]]; then
+                read -p "  Allowed Foreign IP [default: ${old_fo:-any}]: " in_al
+                new_peer=$(sanitize_field "${in_al:-${old_fo:-any}}")
             else
-                extra="ch=${N_CH}${extra:+;$extra}"
+                read -p "  IRAN Server Address (IP or Domain) [default: ${old_ir}]: " in_ir
+                new_peer=$(sanitize_field "${in_ir:-$old_ir}")
+                [[ -z "$new_peer" ]] && { echo -e "${RED}  ✗ Address cannot be empty.${RESET}"; return; }
             fi
         fi
     fi
 
-    local TMP=$(mktemp) c_id c_d c_pr c_r c_pe c_tp c_po c_s c_t c_ex
-    while IFS='|' read -r c_id c_d c_pr c_r c_pe c_tp c_po c_s c_t c_ex; do
-        [[ -z "$c_id" ]] && continue
-        if [[ "$c_id" == "$TID" ]]; then
-            echo "${c_id}|${c_d}|${c_pr}|${c_r}|${peer}|${tport}|${c_po}|${c_s}|${c_t}|${extra}" >> "$TMP"
-        else
-            echo "${c_id}|${c_d}|${c_pr}|${c_r}|${c_pe}|${c_tp}|${c_po}|${c_s}|${c_t}|${c_ex}" >> "$TMP"
+    # Tunnel port
+    if [[ "$new_proto" == "gre" || "$new_proto" == "icmp" ]]; then
+        new_tport="0"
+    else
+        local sug_port="$def_port"
+        [[ "$dir" == "$new_dir" && "$tport" =~ ^[0-9]+$ && "$tport" -gt 0 ]] && sug_port="$tport"
+        read -p "  Tunnel Port [default: ${sug_port}]: " IN_TP
+        new_tport=$(sanitize_field "${IN_TP:-$sug_port}")
+        if ! [[ "$new_tport" =~ ^[0-9]+$ ]] || (( new_tport < 1 || new_tport > 65535 )); then
+            echo -e "${RED}  ✗ Invalid port.${RESET}"; return
         fi
-    done < "$CONFIG_FILE"
-    mv "$TMP" "$CONFIG_FILE"
+    fi
 
-    rebuild_nat
-    apply_single_tunnel "$id" "$dir" "$proto" "$role" "$peer" "$tport" "$tok" "$extra"
-    rebuild_nat
-    echo -e "${GREEN}  ✓ Tunnel #${TID} updated and restarted.${RESET}"
+    # Token or Forward Mode
+    if [[ "$new_dir" == "reverse" ]]; then
+        local sug_tok
+        if [[ "$dir" == "reverse" && -n "$tok" ]]; then
+            sug_tok="$tok"
+        else
+            sug_tok=$(gen_token "$id")
+        fi
+        read -p "  Auth Token [default: ${sug_tok}]: " IN_TOK
+        new_tok=$(sanitize_field "${IN_TOK:-$sug_tok}")
+        [[ -z "$new_tok" ]] && { echo -e "${RED}  ✗ Token cannot be empty.${RESET}"; return; }
+    else
+        if [[ "$dir" == "direct" && ( "$tok" == "masquerade" || "$tok" == "realip" ) ]]; then
+            new_tok="$tok"
+        else
+            echo -e "   ${CYAN}1${RESET} ▸ Masquerade  ${CYAN}2${RESET} ▸ Real IP"
+            read -p "  Forward Mode [1-2, default: 1]: " M_OPT
+            new_tok="masquerade"
+            [[ "$M_OPT" == "2" ]] && new_tok="realip"
+        fi
+    fi
+
+    # User ports on IRAN
+    if [[ "$role" == "iran" ]]; then
+        local sug_ports="$ports"
+        [[ -z "$sug_ports" || "$sug_ports" == "-" ]] && { [[ "$new_dir" == "reverse" ]] && sug_ports="443" || sug_ports="all"; }
+        read -p "  User Ports [default: ${sug_ports}]: " IN_P
+        IN_P=$(sanitize_field "${IN_P:-$sug_ports}")
+        if ! valid_ports_spec "$IN_P"; then
+            echo -e "${RED}  ✗ Invalid port format.${RESET}"; return
+        fi
+        new_ports="$IN_P"
+        if [[ "$new_ports" == "all" ]]; then
+            read -p "  SSH Port to protect [default: ${ssh:-22}]: " IN_S
+            IN_S=$(sanitize_field "${IN_S:-${ssh:-22}}")
+            [[ "$IN_S" =~ ^[0-9]+$ ]] && (( IN_S >= 1 && IN_S <= 65535 )) && new_ssh="$IN_S"
+        fi
+    else
+        new_ports="-"
+    fi
+
+    # Protocol-specific extras
+    if [[ "$new_dir" == "reverse" ]]; then
+        if [[ "$role" == "foreign" ]]; then
+            local dch max_ch=32
+            dch=$(get_default_ch "$new_proto")
+            [[ "$new_proto" == "tcppool" || "$new_proto" == "stealth" ]] && max_ch=64
+            read -p "  Channels / Pool Size [1-${max_ch}, default: ${dch}]: " IN_CH
+            IN_CH=$(sanitize_field "${IN_CH:-$dch}")
+            if ! [[ "$IN_CH" =~ ^[0-9]+$ ]] || (( IN_CH < 1 || IN_CH > max_ch )); then
+                IN_CH="$dch"
+            fi
+            new_extra="ch=${IN_CH}"
+        fi
+
+        if [[ "$new_proto" == "wsmux" ]]; then
+            if [[ "$role" == "foreign" ]]; then
+                read -p "  WebSocket Host [default: ${new_peer}]: " IN_WH
+                IN_WH=$(sanitize_field "${IN_WH:-$new_peer}")
+                new_extra=$(set_extra_val "$new_extra" "host" "$IN_WH")
+            fi
+            read -p "  WebSocket Path [default: /ws]: " IN_WP
+            IN_WP=$(sanitize_field "${IN_WP:-/ws}")
+            [[ "$IN_WP" != /* ]] && IN_WP="/${IN_WP}"
+            new_extra=$(set_extra_val "$new_extra" "path" "$IN_WP")
+        elif [[ "$new_proto" == "kcpmux" ]]; then
+            read -p "  KCP Mode (fast/normal) [default: fast]: " IN_KM
+            IN_KM=$(sanitize_field "${IN_KM:-fast}")
+            [[ "$IN_KM" != "normal" ]] && IN_KM="fast"
+            read -p "  KCP MTU [512-1450, default: 1350]: " IN_MTU
+            IN_MTU=$(sanitize_field "${IN_MTU:-1350}")
+            if ! [[ "$IN_MTU" =~ ^[0-9]+$ ]] || (( IN_MTU < 512 || IN_MTU > 1450 )); then IN_MTU=1350; fi
+            new_extra=$(set_extra_val "$new_extra" "mode" "$IN_KM")
+            new_extra=$(set_extra_val "$new_extra" "mtu" "$IN_MTU")
+        elif [[ "$new_proto" == "stealth" && "$role" == "iran" ]]; then
+            new_extra="decoy=nginx404"
+        elif [[ "$role" == "iran" ]]; then
+            new_extra="nodelay=1"
+        fi
+    else
+        if [[ "$new_proto" == "gre-fou" ]]; then
+            read -p "  Interface MTU [576-1500, default: 1360]: " IN_MTU
+            IN_MTU=$(sanitize_field "${IN_MTU:-1360}")
+            if ! [[ "$IN_MTU" =~ ^[0-9]+$ ]] || (( IN_MTU < 576 || IN_MTU > 1500 )); then IN_MTU=1360; fi
+            new_extra="mtu=${IN_MTU}"
+        elif [[ "$new_proto" == "icmp" ]]; then
+            local def_k
+            def_k=$(gen_token "$id")
+            read -p "  ICMP Obfuscation Key [default: ${def_k}]: " IN_KEY
+            IN_KEY=$(sanitize_field "${IN_KEY:-$def_k}")
+            read -p "  Interface MTU [576-1460, default: 1300]: " IN_MTU
+            IN_MTU=$(sanitize_field "${IN_MTU:-1300}")
+            if ! [[ "$IN_MTU" =~ ^[0-9]+$ ]] || (( IN_MTU < 576 || IN_MTU > 1460 )); then IN_MTU=1300; fi
+            new_extra="key=${IN_KEY};mtu=${IN_MTU}"
+        else
+            read -p "  Interface MTU [576-1500, blank for default]: " IN_MTU
+            IN_MTU=$(sanitize_field "$IN_MTU")
+            if [[ "$IN_MTU" =~ ^[0-9]+$ ]] && (( IN_MTU >= 576 && IN_MTU <= 1500 )); then
+                new_extra="mtu=${IN_MTU}"
+            fi
+        fi
+    fi
+
+    apply_tunnel_changes "$id" "$new_dir" "$new_proto" "$role" "$new_peer" "$new_tport" "$new_ports" "$new_ssh" "$new_tok" "$new_extra"
+    echo -e "${GREEN}${BOLD}  ✓ Tunnel #${id} switched to ${new_dir^^}:${new_proto^^}!${RESET}"
+    echo -e "${YELLOW}  نکته: همین پروتکل و مشخصات را روی سرور مقابل هم ست کن:${RESET}"
+    if [[ "$new_dir" == "reverse" ]]; then
+        echo -e "  ${YELLOW}  Port: ${new_tport}  |  Token: ${new_tok}${RESET}"
+        [[ "$new_proto" == "wsmux" ]] && echo -e "  ${YELLOW}  WS Path: $(get_extra_val "$new_extra" path /ws)${RESET}"
+        [[ "$new_proto" == "kcpmux" ]] && echo -e "  ${YELLOW}  KCP Mode: $(get_extra_val "$new_extra" mode fast) | MTU: $(get_extra_val "$new_extra" mtu 1350)${RESET}"
+    elif [[ "$new_proto" == "icmp" ]]; then
+        echo -e "  ${YELLOW}  ICMP Key: $(get_extra_val "$new_extra" key)${RESET}"
+    fi
+}
+
+manage_edit_mtu() {
+    local id="$1" dir="$2" proto="$3" role="$4" peer="$5" tport="$6" ports="$7" ssh="$8" tok="$9" extra="${10}"
+    local min_m=576 max_m=1500 def_m=""
+    case "$proto" in
+        kcpmux)  min_m=512; max_m=1450; def_m=1350 ;;
+        gre-fou) min_m=576; max_m=1500; def_m=1360 ;;
+        icmp)    min_m=576; max_m=1460; def_m=1300 ;;
+        gre)     min_m=576; max_m=1500; def_m="default" ;;
+        *)
+            echo -e "${YELLOW}  [!] ${proto^^} is a Layer-4 TCP tunnel and manages packet sizing automatically via PMTU probing.${RESET}"
+            return
+            ;;
+    esac
+
+    local cur_m
+    cur_m=$(get_extra_val "$extra" mtu "$def_m")
+    echo ""
+    read -p "  New MTU [${min_m}-${max_m}, current: ${cur_m}]: " IN_MTU
+    IN_MTU=$(sanitize_field "$IN_MTU")
+    [[ -z "$IN_MTU" ]] && { echo -e "${DIM}  No change.${RESET}"; return; }
+    if ! [[ "$IN_MTU" =~ ^[0-9]+$ ]] || (( IN_MTU < min_m || IN_MTU > max_m )); then
+        echo -e "${RED}  ✗ Invalid MTU (${min_m}-${max_m}).${RESET}"; return
+    fi
+
+    local new_extra
+    new_extra=$(set_extra_val "$extra" "mtu" "$IN_MTU")
+    apply_tunnel_changes "$id" "$dir" "$proto" "$role" "$peer" "$tport" "$ports" "$ssh" "$tok" "$new_extra"
+    echo -e "${GREEN}  ✓ MTU updated -> ${IN_MTU}${RESET}"
+}
+
+manage_edit_channels() {
+    local id="$1" dir="$2" proto="$3" role="$4" peer="$5" tport="$6" ports="$7" ssh="$8" tok="$9" extra="${10}"
+    if [[ "$dir" != "reverse" ]]; then
+        echo -e "${YELLOW}  [!] Direct Layer-3 tunnels do not use mux channels or socket pools.${RESET}"
+        return
+    fi
+    if [[ "$role" != "foreign" ]]; then
+        echo -e "${YELLOW}  [!] Channel / Pool count is configured on the FOREIGN server (connector side).${RESET}"
+        return
+    fi
+
+    local min_c=1 max_c=32 lbl="Mux Channels" def_c
+    def_c=$(get_default_ch "$proto")
+    if [[ "$proto" == "tcppool" || "$proto" == "stealth" ]]; then
+        min_c=2; max_c=64; lbl="Idle Pool Size"
+    fi
+
+    local cur_c
+    cur_c=$(get_extra_val "$extra" ch "$def_c")
+    echo ""
+    read -p "  New ${lbl} [${min_c}-${max_c}, current: ${cur_c}]: " IN_CH
+    IN_CH=$(sanitize_field "$IN_CH")
+    [[ -z "$IN_CH" || "$IN_CH" == "$cur_c" ]] && { echo -e "${DIM}  No change.${RESET}"; return; }
+    if ! [[ "$IN_CH" =~ ^[0-9]+$ ]] || (( IN_CH < min_c || IN_CH > max_c )); then
+        echo -e "${RED}  ✗ Invalid value (${min_c}-${max_c}).${RESET}"; return
+    fi
+
+    local new_extra
+    new_extra=$(set_extra_val "$extra" "ch" "$IN_CH")
+    apply_tunnel_changes "$id" "$dir" "$proto" "$role" "$peer" "$tport" "$ports" "$ssh" "$tok" "$new_extra"
+    echo -e "${GREEN}  ✓ ${lbl} updated -> ${IN_CH}${RESET}"
+}
+
+manage_edit_peer() {
+    local id="$1" dir="$2" proto="$3" role="$4" peer="$5" tport="$6" ports="$7" ssh="$8" tok="$9" extra="${10}"
+    local new_peer="$peer"
+    echo ""
+    if [[ "$dir" == "reverse" ]]; then
+        if [[ "$role" == "iran" ]]; then
+            read -p "  Allowed Foreign IP (IP or any) [current: ${peer}]: " IN_P
+            new_peer=$(sanitize_field "${IN_P:-$peer}")
+        else
+            read -p "  IRAN Server Address (IP or Domain) [current: ${peer}]: " IN_P
+            new_peer=$(sanitize_field "${IN_P:-$peer}")
+        fi
+        [[ -z "$new_peer" ]] && { echo -e "${RED}  ✗ Cannot be empty.${RESET}"; return; }
+    else
+        local cur_ir="${peer%,*}" cur_fo="${peer#*,}" in_ir in_fo
+        read -p "  IRAN Public IP [current: ${cur_ir}]: " in_ir
+        read -p "  FOREIGN Public IP [current: ${cur_fo}]: " in_fo
+        in_ir=$(sanitize_field "${in_ir:-$cur_ir}")
+        in_fo=$(sanitize_field "${in_fo:-$cur_fo}")
+        [[ -z "$in_ir" || -z "$in_fo" ]] && { echo -e "${RED}  ✗ IPs cannot be empty.${RESET}"; return; }
+        new_peer="${in_ir},${in_fo}"
+    fi
+
+    [[ "$new_peer" == "$peer" ]] && { echo -e "${DIM}  No change.${RESET}"; return; }
+    apply_tunnel_changes "$id" "$dir" "$proto" "$role" "$new_peer" "$tport" "$ports" "$ssh" "$tok" "$extra"
+    echo -e "${GREEN}  ✓ Peer IP updated -> ${new_peer}${RESET}"
+}
+
+manage_edit_tok_or_mode() {
+    local id="$1" dir="$2" proto="$3" role="$4" peer="$5" tport="$6" ports="$7" ssh="$8" tok="$9" extra="${10}"
+    local new_tok="$tok"
+    echo ""
+    if [[ "$dir" == "reverse" ]]; then
+        echo -e "  Current Auth Token: ${YELLOW}${tok}${RESET}"
+        read -p "  New Auth Token (type 'g' to auto-generate): " IN_TOK
+        IN_TOK=$(sanitize_field "$IN_TOK")
+        [[ -z "$IN_TOK" ]] && { echo -e "${DIM}  No change.${RESET}"; return; }
+        [[ "$IN_TOK" == "g" || "$IN_TOK" == "G" ]] && new_tok=$(gen_token "$id") || new_tok="$IN_TOK"
+    else
+        echo -e "  Current Forward Mode: ${YELLOW}${tok}${RESET}"
+        echo -e "   ${CYAN}1${RESET} ▸ Masquerade"
+        echo -e "   ${CYAN}2${RESET} ▸ Real IP"
+        read -p "  Select [1-2]: " M_OPT
+        [[ "$M_OPT" == "1" ]] && new_tok="masquerade"
+        [[ "$M_OPT" == "2" ]] && new_tok="realip"
+        [[ "$new_tok" == "$tok" ]] && { echo -e "${DIM}  No change.${RESET}"; return; }
+    fi
+
+    apply_tunnel_changes "$id" "$dir" "$proto" "$role" "$peer" "$tport" "$ports" "$ssh" "$new_tok" "$extra"
+    echo -e "${GREEN}  ✓ Updated -> ${new_tok}${RESET}"
+    [[ "$dir" == "reverse" ]] && echo -e "${YELLOW}  نکته: همین Token را روی سرور مقابل هم وارد کن.${RESET}"
+}
+
+manage_edit_extra() {
+    local id="$1" dir="$2" proto="$3" role="$4" peer="$5" tport="$6" ports="$7" ssh="$8" tok="$9" extra="${10}"
+    local new_extra="$extra"
+    echo ""
+    case "$proto" in
+        wsmux)
+            local cur_wp cur_wh in_wp in_wh
+            cur_wp=$(get_extra_val "$extra" path "/ws")
+            read -p "  New WebSocket Path [current: ${cur_wp}]: " in_wp
+            in_wp=$(sanitize_field "${in_wp:-$cur_wp}")
+            [[ "$in_wp" != /* ]] && in_wp="/${in_wp}"
+            new_extra=$(set_extra_val "$new_extra" "path" "$in_wp")
+            if [[ "$role" == "foreign" ]]; then
+                cur_wh=$(get_extra_val "$extra" host "$peer")
+                read -p "  New WebSocket Host Header [current: ${cur_wh}]: " in_wh
+                in_wh=$(sanitize_field "${in_wh:-$cur_wh}")
+                new_extra=$(set_extra_val "$new_extra" "host" "$in_wh")
+            fi
+            ;;
+        kcpmux)
+            local cur_km in_km
+            cur_km=$(get_extra_val "$extra" mode "fast")
+            echo -e "  Current KCP Mode: ${YELLOW}${cur_km}${RESET}"
+            echo -e "   ${GREEN}1${RESET} ▸ fast   ${DIM}(کمترین پینگ)${RESET}"
+            echo -e "   ${CYAN}2${RESET} ▸ normal ${DIM}(مصرف کمتر در شبکه سالم)${RESET}"
+            read -p "  Select [1-2]: " in_km
+            [[ "$in_km" == "1" ]] && new_extra=$(set_extra_val "$new_extra" "mode" "fast")
+            [[ "$in_km" == "2" ]] && new_extra=$(set_extra_val "$new_extra" "mode" "normal")
+            ;;
+        icmp)
+            local cur_k in_k
+            cur_k=$(get_extra_val "$extra" key "neco${id}")
+            read -p "  New ICMP Obfuscation Key [current: ${cur_k}]: " in_k
+            in_k=$(sanitize_field "${in_k:-$cur_k}")
+            new_extra=$(set_extra_val "$new_extra" "key" "$in_k")
+            echo -e "${YELLOW}  نکته: همین Key را روی سرور مقابل هم ست کن.${RESET}"
+            ;;
+        *)
+            echo -e "${YELLOW}  [!] No additional protocol-specific options for ${proto^^}.${RESET}"
+            return
+            ;;
+    esac
+
+    [[ "$new_extra" == "$extra" ]] && { echo -e "${DIM}  No change.${RESET}"; return; }
+    apply_tunnel_changes "$id" "$dir" "$proto" "$role" "$peer" "$tport" "$ports" "$ssh" "$tok" "$new_extra"
+    echo -e "${GREEN}  ✓ Extra options updated and applied.${RESET}"
+}
+
+manage_tunnel() {
+    list_tunnels || return
+    echo -e "${YELLOW}  ▸ Enter Tunnel ID to manage:${RESET}"
+    read -p "  > " TID
+    TID=$(sanitize_field "$TID")
+    if ! [[ "$TID" =~ ^[0-9]+$ ]] || ! grep -q "^${TID}|" "$CONFIG_FILE"; then
+        echo -e "${RED}  ✗ Tunnel ID '${TID}' not found.${RESET}"; return
+    fi
+
+    while true; do
+        local row
+        row=$(grep "^${TID}|" "$CONFIG_FILE" | head -n1)
+        if [[ -z "$row" ]]; then
+            echo -e "${YELLOW}  [!] Tunnel #${TID} no longer exists.${RESET}"
+            return
+        fi
+
+        local id dir proto role peer tport ports ssh tok extra
+        IFS='|' read -r id dir proto role peer tport ports ssh tok extra <<< "$row"
+
+        section_header "Manage Tunnel #${id}" "مدیریت کامل تنظیمات تانل انتخاب‌شده"
+        show_tunnel_card "$id" "$dir" "$proto" "$role" "$peer" "$tport" "$ports" "$ssh" "$tok" "$extra"
+        echo ""
+        echo -e "   ${CYAN}${BOLD}1${RESET} ▸ ${BOLD}Edit User Ports${RESET}         ${DIM}• افزودن/حذف/جایگزینی پورت کاربران و SSH${RESET}"
+        echo -e "   ${CYAN}${BOLD}2${RESET} ▸ ${BOLD}Edit Tunnel Port${RESET}        ${DIM}• تغییر پورت اصلی تانل${RESET}"
+        echo -e "   ${MAGENTA}${BOLD}3${RESET} ▸ ${BOLD}Edit Protocol${RESET}           ${DIM}• تغییر پروتکل یا جابه‌جایی Reverse/Direct${RESET}"
+        echo -e "   ${CYAN}${BOLD}4${RESET} ▸ ${BOLD}Edit MTU${RESET}                ${DIM}• تغییر MTU (برای KCP / GRE / FOU / ICMP)${RESET}"
+        echo -e "   ${CYAN}${BOLD}5${RESET} ▸ ${BOLD}Edit Channels / Pool${RESET}    ${DIM}• تغییر تعداد کانال یا استخر (روی خارج)${RESET}"
+        echo -e "   ${CYAN}${BOLD}6${RESET} ▸ ${BOLD}Edit Peer / Server IPs${RESET}  ${DIM}• تغییر آی‌پی ایران، خارج یا Allow IP${RESET}"
+        if [[ "$dir" == "reverse" ]]; then
+            echo -e "   ${CYAN}${BOLD}7${RESET} ▸ ${BOLD}Edit Auth Token${RESET}         ${DIM}• تغییر یا ساخت توکن جدید${RESET}"
+        else
+            echo -e "   ${CYAN}${BOLD}7${RESET} ▸ ${BOLD}Edit Forward Mode${RESET}       ${DIM}• جابه‌جایی بین Masquerade و Real IP${RESET}"
+        fi
+        echo -e "   ${CYAN}${BOLD}8${RESET} ▸ ${BOLD}Edit Extra Options${RESET}      ${DIM}• WS Host/Path • KCP Mode • ICMP Key${RESET}"
+        echo -e "   ${GREEN}${BOLD}9${RESET} ▸ ${BOLD}Test & Diagnostics${RESET}      ${DIM}• تست سلامت و پینگ همین تانل${RESET}"
+        echo -e "   ${YELLOW}${BOLD}10${RESET} ▸ ${BOLD}Restart This Tunnel${RESET}    ${DIM}• ری‌استارت فقط همین تانل${RESET}"
+        echo -e "   ${RED}${BOLD}11${RESET} ▸ ${BOLD}Delete This Tunnel${RESET}     ${DIM}• حذف کامل همین تانل${RESET}"
+        echo -e "   ${DIM}${BOLD}0${RESET} ▸ ${DIM}Back to Main Menu${RESET}"
+        echo -e "${DIM}  ────────────────────────────────────────────────${RESET}"
+        read -p "  Select [0-11]: " M_OPT
+
+        case "$M_OPT" in
+            1)  manage_edit_user_ports "$id" "$dir" "$proto" "$role" "$peer" "$tport" "$ports" "$ssh" "$tok" "$extra" ;;
+            2)  manage_edit_tunnel_port "$id" "$dir" "$proto" "$role" "$peer" "$tport" "$ports" "$ssh" "$tok" "$extra" ;;
+            3)  manage_edit_protocol "$id" "$dir" "$proto" "$role" "$peer" "$tport" "$ports" "$ssh" "$tok" "$extra" ;;
+            4)  manage_edit_mtu "$id" "$dir" "$proto" "$role" "$peer" "$tport" "$ports" "$ssh" "$tok" "$extra" ;;
+            5)  manage_edit_channels "$id" "$dir" "$proto" "$role" "$peer" "$tport" "$ports" "$ssh" "$tok" "$extra" ;;
+            6)  manage_edit_peer "$id" "$dir" "$proto" "$role" "$peer" "$tport" "$ports" "$ssh" "$tok" "$extra" ;;
+            7)  manage_edit_tok_or_mode "$id" "$dir" "$proto" "$role" "$peer" "$tport" "$ports" "$ssh" "$tok" "$extra" ;;
+            8)  manage_edit_extra "$id" "$dir" "$proto" "$role" "$peer" "$tport" "$ports" "$ssh" "$tok" "$extra" ;;
+            9)
+                section_header "Diagnostics for Tunnel #${id}" "نتیجه تست و وضعیت لحظه‌ای"
+                if [[ "$dir" == "reverse" ]]; then
+                    test_reverse_tunnel "$id" "$proto" "$role" "$peer" "$tport" "$tok" "$extra"
+                else
+                    test_direct_tunnel "$id" "$proto" "$role"
+                fi
+                ;;
+            10)
+                apply_tunnel_changes "$id" "$dir" "$proto" "$role" "$peer" "$tport" "$ports" "$ssh" "$tok" "$extra"
+                echo -e "${GREEN}  ✓ Tunnel #${id} restarted.${RESET}"
+                ;;
+            11)
+                read -p "  Delete Tunnel #${id} permanently? [y/N]: " CONF
+                if [[ "$CONF" == "y" || "$CONF" == "Y" ]]; then
+                    stop_tunnel_runtime "$id"
+                    remove_tunnel_row "$id"
+                    rebuild_nat
+                    echo -e "${GREEN}  ✓ Tunnel #${id} deleted.${RESET}"
+                    return
+                fi
+                echo -e "${DIM}  Cancelled.${RESET}"
+                ;;
+            0|"") return ;;
+            *) echo -e "${RED}  ✗ Invalid option.${RESET}" ;;
+        esac
+    done
 }
 
 test_tunnel_health() {
     list_tunnels || return
     read -p "  Enter Tunnel ID to test: " TID
-    grep -q "^${TID}|" "$CONFIG_FILE" || { echo -e "${RED}  ✗ Not found.${RESET}"; return; }
+    TID=$(sanitize_field "$TID")
+    if ! [[ "$TID" =~ ^[0-9]+$ ]] || ! grep -q "^${TID}|" "$CONFIG_FILE"; then
+        echo -e "${RED}  ✗ Not found.${RESET}"; return
+    fi
     local id dir proto role peer tport ports ssh tok extra
-    IFS='|' read -r id dir proto role peer tport ports ssh tok extra <<< "$(grep "^${TID}|" "$CONFIG_FILE")"
+    IFS='|' read -r id dir proto role peer tport ports ssh tok extra <<< "$(grep "^${TID}|" "$CONFIG_FILE" | head -n1)"
 
     section_header "Diagnostics for Tunnel #${id}" "نتیجه تست و وضعیت لحظه‌ای"
     if [[ "$dir" == "reverse" ]]; then
@@ -167,7 +810,10 @@ restart_all_services() {
         [[ -z "$id" || "$id" == \#* ]] && continue
         stop_tunnel_runtime "$id"
     done < "$CONFIG_FILE"
-    [[ -s "$CONFIG_FILE" ]] && apply_all_tunnels
+    if [[ -s "$CONFIG_FILE" ]]; then
+        apply_all_tunnels
+        apply_all_gre_mtu_hooks
+    fi
     [[ -f "$RATIO_CONF" ]] && install_ratio_service
     echo -e "${GREEN}${BOLD}  ✓ All services restarted!${RESET}"
 }
@@ -175,45 +821,58 @@ restart_all_services() {
 delete_tunnel() {
     list_tunnels || return
     read -p "  Enter Tunnel ID or all: " DEL_ID
+    DEL_ID=$(sanitize_field "$DEL_ID")
     if [[ "$DEL_ID" == "all" ]]; then
+        read -p "  Delete ALL tunnels permanently? [y/N]: " CONF
+        [[ "$CONF" != "y" && "$CONF" != "Y" ]] && { echo -e "${DIM}  Cancelled.${RESET}"; return; }
         local id rest
-        while IFS='|' read -r id rest; do [[ -n "$id" ]] && stop_tunnel_runtime "$id"; done < "$CONFIG_FILE"
-        > "$CONFIG_FILE"; rebuild_nat; echo -e "${GREEN}  ✓ All tunnels deleted.${RESET}"
+        while IFS='|' read -r id rest; do [[ -n "$id" && "$id" != \#* ]] && stop_tunnel_runtime "$id"; done < "$CONFIG_FILE"
+        : > "$CONFIG_FILE"
+        rebuild_nat
+        echo -e "${GREEN}  ✓ All tunnels deleted.${RESET}"
     else
-        grep -q "^${DEL_ID}|" "$CONFIG_FILE" || { echo -e "${RED}  ✗ Not found.${RESET}"; return; }
+        if ! [[ "$DEL_ID" =~ ^[0-9]+$ ]] || ! grep -q "^${DEL_ID}|" "$CONFIG_FILE"; then
+            echo -e "${RED}  ✗ Not found.${RESET}"; return
+        fi
         stop_tunnel_runtime "$DEL_ID"
-        grep -v "^${DEL_ID}|" "$CONFIG_FILE" > "${CONFIG_FILE}.tmp" && mv "${CONFIG_FILE}.tmp" "$CONFIG_FILE"
-        rebuild_nat; echo -e "${GREEN}  ✓ Tunnel #${DEL_ID} deleted.${RESET}"
+        remove_tunnel_row "$DEL_ID"
+        rebuild_nat
+        echo -e "${GREEN}  ✓ Tunnel #${DEL_ID} deleted.${RESET}"
     fi
 }
 
-[[ "$1" == "--restore" ]] && { apply_all_tunnels; exit 0; }
+# ───────── Boot / Menu ─────────
+
+if [[ "$1" == "--restore" ]]; then
+    apply_all_tunnels
+    apply_all_gre_mtu_hooks
+    exit 0
+fi
+
 setup_persistence
 
 while true; do
     show_banner
-    echo -e "   ${CYAN}${BOLD}1${RESET} ▸ ${BOLD}Add New Tunnel${RESET}       ${DIM}• Reverse (TCP/WS/KCP) یا Direct (GRE/FOU)${RESET}"
-    echo -e "   ${CYAN}${BOLD}2${RESET} ▸ ${BOLD}Edit User Ports${RESET}      ${DIM}• ویرایش پورت‌های کانفیگ کاربران${RESET}"
-    echo -e "   ${CYAN}${BOLD}3${RESET} ▸ ${BOLD}Edit Peer / Channels${RESET} ${DIM}• تغییر آی‌پی، پورت تانل یا تعداد کانال${RESET}"
-    echo -e "   ${CYAN}${BOLD}4${RESET} ▸ ${BOLD}List Tunnels${RESET}         ${DIM}• نمایش وضعیت و آمار لحظه‌ای${RESET}"
-    echo -e "   ${CYAN}${BOLD}5${RESET} ▸ ${BOLD}Test & Diagnostics${RESET}   ${DIM}• تست اتصال، پینگ و سلامت تانل${RESET}"
-    echo -e "   ${YELLOW}${BOLD}6${RESET} ▸ ${BOLD}Restart All Services${RESET} ${DIM}• ری‌استارت کامل تانل‌ها و Ratio${RESET}"
-    echo -e "   ${GREEN}${BOLD}9${RESET} ▸ ${BOLD}Smart TCP Fake Upload${RESET}${DIM}• آپلود فیک هوشمند (Ratio Keeper)${RESET}"
-    echo -e "   ${RED}${BOLD}10${RESET} ▸ ${BOLD}Delete Tunnel${RESET}        ${DIM}• حذف تانل${RESET}"
+    echo -e "   ${CYAN}${BOLD}1${RESET} ▸ ${BOLD}Add New Tunnel${RESET}         ${DIM}• Reverse (TCP/WS/KCP/POOL/STEALTH) | Direct (GRE/FOU/ICMP)${RESET}"
+    echo -e "   ${GREEN}${BOLD}2${RESET} ▸ ${BOLD}Manage Tunnel${RESET}          ${DIM}• مدیریت کامل تانل (پورت، پروتکل، MTU، کانال، IP، توکن و...)${RESET}"
+    echo -e "   ${CYAN}${BOLD}3${RESET} ▸ ${BOLD}List Tunnels${RESET}           ${DIM}• نمایش وضعیت و آمار لحظه‌ای${RESET}"
+    echo -e "   ${CYAN}${BOLD}4${RESET} ▸ ${BOLD}Test & Diagnostics${RESET}     ${DIM}• تست اتصال، پینگ و سلامت تانل${RESET}"
+    echo -e "   ${YELLOW}${BOLD}5${RESET} ▸ ${BOLD}Restart All Services${RESET}   ${DIM}• ری‌استارت کامل تانل‌ها و Ratio${RESET}"
+    echo -e "   ${GREEN}${BOLD}9${RESET} ▸ ${BOLD}Smart TCP Fake Upload${RESET}  ${DIM}• آپلود فیک هوشمند (Ratio Keeper)${RESET}"
+    echo -e "   ${RED}${BOLD}10${RESET} ▸ ${BOLD}Delete Tunnel${RESET}         ${DIM}• حذف سریع تکی یا همگانی${RESET}"
     echo -e "   ${DIM}${BOLD}0${RESET} ▸ ${DIM}Exit${RESET}"
     echo -e "${DIM}  ────────────────────────────────────────────────${RESET}"
     read -p "  Select an option: " CHOICE
     case "$CHOICE" in
-        1) add_tunnel ;;
-        2) edit_ports ;;
-        3) edit_peer_or_channels ;;
-        4) list_tunnels ;;
-        5) test_tunnel_health ;;
-        6) restart_all_services ;;
-        9) manage_fake_upload ;;
+        1)  add_tunnel ;;
+        2)  manage_tunnel ;;
+        3)  list_tunnels ;;
+        4)  test_tunnel_health ;;
+        5)  restart_all_services ;;
+        9)  manage_fake_upload ;;
         10) delete_tunnel ;;
-        0) exit 0 ;;
-        *) echo -e "${RED}  ✗ Invalid selection.${RESET}" ;;
+        0)  exit 0 ;;
+        *)  echo -e "${RED}  ✗ Invalid selection.${RESET}" ;;
     esac
     echo ""
 done
