@@ -1,17 +1,19 @@
 #!/bin/bash
 
-disable_offloads() {
+tune_direct_offloads() {
     local tun="$1" remote_pub="${2:-}"
     command -v ethtool >/dev/null 2>&1 || return 0
     local wan_if="" route_if="" if_list=() iface feat
-    wan_if=$(ip -4 route show default 2>/dev/null | awk '{print $5; exit}')
+    wan_if=$(get_default_iface)
     [[ -n "$remote_pub" ]] && route_if=$(ip -4 route get "$remote_pub" 2>/dev/null | sed -n 's/.* dev \([^ ]*\).*/\1/p' | head -n1)
     [[ -n "$wan_if" ]] && if_list+=("$wan_if")
     [[ -n "$route_if" && "$route_if" != "$wan_if" ]] && if_list+=("$route_if")
     [[ -n "$tun" ]] && if_list+=("$tun")
+
+    # Keep GRO/GSO/TSO & checksums ON for 10G throughput; keep LRO OFF
     for iface in "${if_list[@]}"; do
-        for feat in tso gso gro lro tx-udp_tnl-segmentation tx-udp_tnl-csum-segmentation tx-gre-segmentation; do
-            ethtool -K "$iface" "$feat" off 2>/dev/null || true
+        for feat in gro:on gso:on tso:on lro:off rx:on tx:on; do
+            ethtool -K "$iface" "${feat%%:*}" "${feat##*:}" 2>/dev/null || true
         done
     done
 }
@@ -58,21 +60,37 @@ wizard_add_direct() {
     echo -e "  ${BOLD}4) Public IPs:${RESET}"
     read -p "  IRAN Public IP   : " IP_IR
     read -p "  FOREIGN Public IP: " IP_FO
-    IP_IR=${IP_IR// /}; IP_FO=${IP_FO// /}
+    IP_IR="${IP_IR//|/}"; IP_IR="${IP_IR// /}"
+    IP_FO="${IP_FO//|/}"; IP_FO="${IP_FO// /}"
     [[ -z "$IP_IR" || -z "$IP_FO" ]] && { echo -e "${RED}  ✗ IPs cannot be empty.${RESET}"; return 1; }
 
     local TPORT="0" EXTRA=""
     if [[ "$PROTO" == "gre-fou" ]]; then
         local def_udp=$((18500 + TUN_ID))
         read -p "  FOU UDP Port [default: ${def_udp}]: " IN_UDP
-        TPORT=${IN_UDP:-$def_udp}; TPORT=${TPORT// /}
-        read -p "  Interface MTU [default: 1360]: " IN_MTU
-        EXTRA="mtu=${IN_MTU:-1360}"
+        TPORT="${IN_UDP:-$def_udp}"; TPORT="${TPORT//|/}"; TPORT="${TPORT// /}"
+        if ! [[ "$TPORT" =~ ^[0-9]+$ ]] || (( TPORT < 1 || TPORT > 65535 )); then
+            echo -e "${RED}  ✗ Invalid UDP port (1-65535).${RESET}"; return 1
+        fi
+        read -p "  Interface MTU [576-1500, default: 1360]: " IN_MTU
+        IN_MTU="${IN_MTU:-1360}"; IN_MTU="${IN_MTU// /}"
+        if ! [[ "$IN_MTU" =~ ^[0-9]+$ ]] || (( IN_MTU < 576 || IN_MTU > 1500 )); then IN_MTU=1360; fi
+        EXTRA="mtu=${IN_MTU}"
     elif [[ "$PROTO" == "icmp" ]]; then
-        local def_key=$(gen_token "$TUN_ID")
+        local def_key
+        def_key=$(gen_token "$TUN_ID")
         read -p "  ICMP Obfuscation Key (same on both servers) [default: ${def_key}]: " IN_KEY
-        read -p "  Interface MTU [default: 1300]: " IN_MTU
-        EXTRA="key=${IN_KEY:-$def_key};mtu=${IN_MTU:-1300}"
+        IN_KEY="${IN_KEY:-$def_key}"; IN_KEY="${IN_KEY//|/}"; IN_KEY="${IN_KEY// /}"
+        read -p "  Interface MTU [576-1460, default: 1300]: " IN_MTU
+        IN_MTU="${IN_MTU:-1300}"; IN_MTU="${IN_MTU// /}"
+        if ! [[ "$IN_MTU" =~ ^[0-9]+$ ]] || (( IN_MTU < 576 || IN_MTU > 1460 )); then IN_MTU=1300; fi
+        EXTRA="key=${IN_KEY};mtu=${IN_MTU}"
+    else
+        read -p "  Interface MTU [576-1500, blank for default]: " IN_MTU
+        IN_MTU="${IN_MTU// /}"
+        if [[ "$IN_MTU" =~ ^[0-9]+$ ]] && (( IN_MTU >= 576 && IN_MTU <= 1500 )); then
+            EXTRA="mtu=${IN_MTU}"
+        fi
     fi
 
     echo ""
@@ -87,11 +105,12 @@ wizard_add_direct() {
     if [[ "$ROLE" == "iran" ]]; then
         echo ""
         read -p "  Ports to Forward (e.g. 443,8443 or all) [default: all]: " IN_P
-        PORTS=${IN_P:-all}; PORTS=${PORTS// /}
+        PORTS="${IN_P:-all}"; PORTS="${PORTS//|/}"; PORTS="${PORTS// /}"
         if [[ "$PORTS" == "all" ]]; then
-            local det_ssh=$(get_protected_ssh_ports "22" | tail -n1)
+            local det_ssh
+            det_ssh=$(get_protected_ssh_ports "22" | tail -n1)
             read -p "  SSH Port to protect [default: ${det_ssh}]: " IN_SSH
-            SSH_PORT=${IN_SSH:-$det_ssh}
+            SSH_PORT="${IN_SSH:-$det_ssh}"; SSH_PORT="${SSH_PORT// /}"
         fi
     fi
 
@@ -102,7 +121,7 @@ wizard_add_direct() {
     setup_persistence
     echo -e "${GREEN}${BOLD}  ✓ Direct ${PROTO^^} tunnel neco-${TUN_ID} is ACTIVE!${RESET}"
     if [[ "$PROTO" == "icmp" ]]; then
-        echo -e "  ${YELLOW}  نکته: روی سرور مقابل هم دقیقاً همین ICMP Key ($(get_extra_val "$EXTRA" key)) را وارد کنید${RESET}"
+        echo -e "  ${YELLOW}  نکته: روی سرور مقابل هم دقیقاً همین ICMP Key ($(get_extra_val "$EXTRA" key "")) را وارد کنید${RESET}"
     fi
 }
 
@@ -110,8 +129,11 @@ start_direct_tunnel() {
     local id="$1" proto="$2" role="$3" peer="$4" tport="$5" fwd_mode="${6:-masquerade}" extra="$7"
     local IP_IRAN="${peer%,*}" IP_FOREIGN="${peer#*,}"
     local TUN_NAME="neco-${id}"
-    local octet=$(get_subnet_octet "$id")
+    local octet
+    octet=$(get_subnet_octet "$id")
     local IRAN_TUN_IP="132.168.${octet}.2" FOREIGN_TUN_IP="132.168.${octet}.1"
+    local LOCAL_PUB="$IP_IRAN" REMOTE_PUB="$IP_FOREIGN" LOCAL_TUN_IP="$IRAN_TUN_IP"
+    [[ "$role" == "foreign" ]] && { LOCAL_PUB="$IP_FOREIGN"; REMOTE_PUB="$IP_IRAN"; LOCAL_TUN_IP="$FOREIGN_TUN_IP"; }
     local TABLE_ID=$((1000 + id)) GRE_KEY=$((1000 + id))
     local TAG="neco-tun-${id}"
 
@@ -119,13 +141,12 @@ start_direct_tunnel() {
     flush_peer_conntrack "$IP_IRAN" "$IP_FOREIGN"
 
     if [[ "$proto" == "icmp" ]]; then
-        local ikey=$(get_extra_val "$extra" key "neco${id}")
-        local mtu=$(get_extra_val "$extra" mtu 1300)
-        local REMOTE_PUB="$IP_FOREIGN" LOCAL_TUN_IP="$IRAN_TUN_IP"
-        [[ "$role" == "foreign" ]] && { REMOTE_PUB="$IP_IRAN"; LOCAL_TUN_IP="$FOREIGN_TUN_IP"; }
-        local SVC_NAME="neco-icmp-${id}.service"
-        local SVC_FILE="/etc/systemd/system/${SVC_NAME}"
-        local MARK_HEX=$(printf '0x%x' $((0x1c00 + id)))
+        local ikey mtu SVC_NAME SVC_FILE MARK_HEX tries=0
+        ikey=$(get_extra_val "$extra" key "neco${id}")
+        mtu=$(get_extra_val "$extra" mtu 1300)
+        SVC_NAME="neco-icmp-${id}.service"
+        SVC_FILE="/etc/systemd/system/${SVC_NAME}"
+        MARK_HEX=$(printf '0x%x' $((0x1c00 + id)))
 
         echo -e "${CYAN}  [*] Starting Direct ICMP #${id} (${TUN_NAME} <-> ${REMOTE_PUB} • MTU ${mtu})...${RESET}"
 
@@ -141,6 +162,8 @@ ExecStart=${ICMP_BIN} ${role} ${TUN_NAME} ${REMOTE_PUB} ${ikey} ${id}
 Restart=always
 RestartSec=2
 Nice=-5
+LimitNOFILE=1048576
+TasksMax=65536
 
 [Install]
 WantedBy=multi-user.target
@@ -149,7 +172,6 @@ EOT
         systemctl enable "$SVC_NAME" >/dev/null 2>&1
         systemctl restart "$SVC_NAME" >/dev/null 2>&1
 
-        local tries=0
         while ! ip link show "$TUN_NAME" >/dev/null 2>&1 && (( tries < 15 )); do
             sleep 0.2; tries=$((tries + 1))
         done
@@ -159,10 +181,12 @@ EOT
             return 1
         fi
 
-        ip link set "$TUN_NAME" mtu "$mtu" txqueuelen 1000 up
+        ip link set "$TUN_NAME" mtu "$mtu" txqueuelen 10000 up
         ip addr replace "${LOCAL_TUN_IP}/30" dev "$TUN_NAME"
-        sysctl -w net.ipv4.conf.all.rp_filter=0 >/dev/null
-        sysctl -w "net.ipv4.conf.${TUN_NAME}.rp_filter=0" >/dev/null
+        apply_tunnel_iface_tuning "$id" "$proto" "$extra"
+        sysctl -w net.ipv4.conf.all.rp_filter=2 >/dev/null
+        sysctl -w net.ipv4.conf.default.rp_filter=2 >/dev/null
+        sysctl -w "net.ipv4.conf.${TUN_NAME}.rp_filter=2" >/dev/null
         [[ "$role" == "iran" ]] && sysctl -w net.ipv4.ip_forward=1 >/dev/null
 
         iptables -I INPUT 1 -s "$REMOTE_PUB" -p icmp -m comment --comment "$TAG" -j ACCEPT
@@ -176,50 +200,57 @@ EOT
         add_tcpmss_rules "$TUN_NAME" "$TAG" "$((mtu - 40))"
 
     elif [[ "$proto" == "gre" ]]; then
-        if [[ "$role" == "iran" ]]; then
-            echo -e "${CYAN}  [*] Starting IRAN Plain GRE (${TUN_NAME})...${RESET}"
-            ip tunnel add "$TUN_NAME" mode gre local "$IP_IRAN" remote "$IP_FOREIGN" key "$GRE_KEY" ttl 255
-            ip link set "$TUN_NAME" up
-            ip addr add "${IRAN_TUN_IP}/30" dev "$TUN_NAME"
-            sysctl -w net.ipv4.ip_forward=1 >/dev/null
-        else
-            echo -e "${CYAN}  [*] Starting FOREIGN Plain GRE (${TUN_NAME})...${RESET}"
-            ip tunnel add "$TUN_NAME" mode gre local "$IP_FOREIGN" remote "$IP_IRAN" key "$GRE_KEY" ttl 255
-            ip link set "$TUN_NAME" up
-            ip addr add "${FOREIGN_TUN_IP}/30" dev "$TUN_NAME"
+        modprobe ip_gre 2>/dev/null || true
+        echo -e "${CYAN}  [*] Starting ${role^^} Plain GRE (${TUN_NAME})...${RESET}"
+        if ! ip tunnel add "$TUN_NAME" mode gre local "$LOCAL_PUB" remote "$REMOTE_PUB" key "$GRE_KEY" ttl 255; then
+            echo -e "${RED}  ✗ Failed to create Plain GRE tunnel ${TUN_NAME}.${RESET}"
+            return 1
         fi
-        sysctl -w net.ipv4.conf.all.rp_filter=0 >/dev/null
-        sysctl -w "net.ipv4.conf.${TUN_NAME}.rp_filter=0" >/dev/null
-        iptables -I INPUT 1 -s "$IP_FOREIGN" -p gre -m comment --comment "$TAG" -j ACCEPT 2>/dev/null || true
-        iptables -I INPUT 1 -s "$IP_IRAN" -p gre -m comment --comment "$TAG" -j ACCEPT 2>/dev/null || true
+        ip link set "$TUN_NAME" txqueuelen 10000 up
+        ip addr replace "${LOCAL_TUN_IP}/30" dev "$TUN_NAME"
+        apply_tunnel_iface_tuning "$id" "$proto" "$extra"
+        tune_direct_offloads "$TUN_NAME" "$REMOTE_PUB"
+        [[ "$role" == "iran" ]] && sysctl -w net.ipv4.ip_forward=1 >/dev/null
+        sysctl -w net.ipv4.conf.all.rp_filter=2 >/dev/null
+        sysctl -w net.ipv4.conf.default.rp_filter=2 >/dev/null
+        sysctl -w "net.ipv4.conf.${TUN_NAME}.rp_filter=2" >/dev/null
+
+        iptables -I INPUT 1 -s "$REMOTE_PUB" -p gre -m comment --comment "$TAG" -j ACCEPT 2>/dev/null || true
         iptables -I FORWARD 1 -i "$TUN_NAME" -m comment --comment "$TAG" -j ACCEPT
         iptables -I FORWARD 1 -o "$TUN_NAME" -m comment --comment "$TAG" -j ACCEPT
         add_tcpmss_rules "$TUN_NAME" "$TAG"
+
     else
         modprobe fou 2>/dev/null || true
         modprobe ip_gre 2>/dev/null || true
-        local mtu=$(get_extra_val "$extra" mtu 1360)
-        local LOCAL_PUB="$IP_IRAN" REMOTE_PUB="$IP_FOREIGN" LOCAL_TUN_IP="$IRAN_TUN_IP"
-        [[ "$role" == "foreign" ]] && { LOCAL_PUB="$IP_FOREIGN"; REMOTE_PUB="$IP_IRAN"; LOCAL_TUN_IP="$FOREIGN_TUN_IP"; }
-        local BIND_IP=$(get_bind_ip_for "$REMOTE_PUB" "$LOCAL_PUB")
+        local mtu BIND_IP
+        mtu=$(get_extra_val "$extra" mtu 1360)
+        BIND_IP=$(get_bind_ip_for "$REMOTE_PUB" "$LOCAL_PUB")
 
         echo -e "${CYAN}  [*] Starting ${TUN_NAME} (GRE-FOU UDP :${tport} • MTU ${mtu})...${RESET}"
-        if ! ip fou show 2>/dev/null | grep -q "port ${tport} "; then
+        if ! ip fou show 2>/dev/null | grep -Eq "(^|[[:space:]])port ${tport}([[:space:]]|$)"; then
             ip fou add port "$tport" ipproto 47 2>/dev/null || true
         fi
         echo "$tport" > "/run/neco-fou-${id}.port"
 
-        ip link add name "$TUN_NAME" type gre local "$BIND_IP" remote "$REMOTE_PUB" key "$GRE_KEY" ttl 255 nopmtudisc encap fou encap-sport "$tport" encap-dport "$tport" encap-csum 2>/dev/null || \
-        ip link add name "$TUN_NAME" type gre local "$BIND_IP" remote "$REMOTE_PUB" key "$GRE_KEY" ttl 255 nopmtudisc encap fou encap-sport "$tport" encap-dport "$tport"
+        if ! {
+            ip link add name "$TUN_NAME" type gre local "$BIND_IP" remote "$REMOTE_PUB" key "$GRE_KEY" ttl 255 nopmtudisc encap fou encap-sport "$tport" encap-dport "$tport" encap-csum 2>/dev/null || \
+            ip link add name "$TUN_NAME" type gre local "$BIND_IP" remote "$REMOTE_PUB" key "$GRE_KEY" ttl 255 nopmtudisc encap fou encap-sport "$tport" encap-dport "$tport"
+        }; then
+            echo -e "${RED}  ✗ Failed to create GRE-FOU tunnel ${TUN_NAME}.${RESET}"
+            return 1
+        fi
 
         sysctl -w "net.ipv6.conf.${TUN_NAME}.disable_ipv6=1" >/dev/null 2>&1 || true
-        ip link set "$TUN_NAME" mtu "$mtu" txqueuelen 1000 up
-        ip addr add "${LOCAL_TUN_IP}/30" dev "$TUN_NAME"
-        command -v tc >/dev/null 2>&1 && tc qdisc replace dev "$TUN_NAME" root fq 2>/dev/null || true
+        ip link set "$TUN_NAME" mtu "$mtu" txqueuelen 10000 up
+        ip addr replace "${LOCAL_TUN_IP}/30" dev "$TUN_NAME"
 
-        disable_offloads "$TUN_NAME" "$REMOTE_PUB"
-        sysctl -w net.ipv4.conf.all.rp_filter=0 >/dev/null
-        sysctl -w "net.ipv4.conf.${TUN_NAME}.rp_filter=0" >/dev/null
+        apply_tunnel_iface_tuning "$id" "$proto" "$extra"
+        tune_direct_offloads "$TUN_NAME" "$REMOTE_PUB"
+        sysctl -w net.ipv4.conf.all.rp_filter=2 >/dev/null
+        sysctl -w net.ipv4.conf.default.rp_filter=2 >/dev/null
+        sysctl -w "net.ipv4.conf.${TUN_NAME}.rp_filter=2" >/dev/null
+
         iptables -I INPUT 1 -s "$REMOTE_PUB" -p udp --dport "$tport" -m comment --comment "$TAG" -j ACCEPT
         iptables -I OUTPUT 1 -d "$REMOTE_PUB" -p udp --dport "$tport" -m comment --comment "$TAG" -j ACCEPT
         iptables -I FORWARD 1 -i "$TUN_NAME" -m comment --comment "$TAG" -j ACCEPT
@@ -230,19 +261,24 @@ EOT
 
     if [[ "$role" == "foreign" && "$fwd_mode" == "realip" ]]; then
         ip route replace default via "$IRAN_TUN_IP" dev "$TUN_NAME" table "$TABLE_ID"
+        ip rule del from "$FOREIGN_TUN_IP" table "$TABLE_ID" 2>/dev/null || true
         ip rule add from "$FOREIGN_TUN_IP" table "$TABLE_ID"
     fi
 }
 
 test_direct_tunnel() {
     local id="$1" proto="$2" role="$3"
-    local octet=$(get_subnet_octet "$id")
+    local octet
+    octet=$(get_subnet_octet "$id")
     local PEER_TUN="132.168.${octet}.1"
     [[ "$role" == "foreign" ]] && PEER_TUN="132.168.${octet}.2"
 
     if ip link show "neco-${id}" >/dev/null 2>&1; then
-        local cur_mtu=$(ip -o link show "neco-${id}" 2>/dev/null | sed -n 's/.*mtu \([0-9]*\).*/\1/p')
-        echo -e "  ${BOLD}Interface neco-${id} :${RESET} ${GREEN}● UP${RESET} ${DIM}• ${proto^^} • MTU ${cur_mtu:-?}${RESET}"
+        local cur_mtu cur_qlen nt_state="OFF"
+        cur_mtu=$(ip -o link show "neco-${id}" 2>/dev/null | sed -n 's/.*mtu \([0-9]*\).*/\1/p')
+        cur_qlen=$(ip -o link show "neco-${id}" 2>/dev/null | sed -n 's/.*qlen \([0-9]*\).*/\1/p')
+        has_raw_notrack_for_tunnel "$id" && nt_state="ON"
+        echo -e "  ${BOLD}Interface neco-${id} :${RESET} ${GREEN}● UP${RESET} ${DIM}• ${proto^^} • MTU ${cur_mtu:-?} • qlen ${cur_qlen:-?} • RAW notrack: ${nt_state}${RESET}"
     else
         echo -e "  ${BOLD}Interface neco-${id} :${RESET} ${RED}○ DOWN${RESET}"
     fi
