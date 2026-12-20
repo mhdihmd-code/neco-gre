@@ -2,9 +2,11 @@
 
 APP_DIR="/opt/neco-gre"
 source "$APP_DIR/lib/common.sh"
-source "$APP_DIR/lib/ratio.sh"
 source "$APP_DIR/lib/direct.sh"
 source "$APP_DIR/lib/reverse.sh"
+
+SYSCTL_10G_FILE="/etc/sysctl.d/99-z-neco-10g.conf"
+RTT_CONF_FILE="/etc/neco-gre/10g-rtt.conf"
 
 # ───────── Helpers ─────────
 
@@ -12,6 +14,34 @@ sanitize_field() {
     local v="$1"
     v="${v//|/}"
     echo "${v// /}"
+}
+
+ensure_config_file() {
+    local dir
+    dir=$(dirname "$CONFIG_FILE")
+    mkdir -p "$dir"
+    [[ -f "$CONFIG_FILE" ]] || : > "$CONFIG_FILE"
+}
+
+get_default_iface() {
+    ip route show default 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="dev"){print $(i+1); exit}}'
+}
+
+build_rps_mask() {
+    local cpus="${1:-1}"
+    [[ "$cpus" =~ ^[0-9]+$ ]] || cpus=1
+    (( cpus < 1 )) && cpus=1
+    local full_chunks=$(( cpus / 32 ))
+    local rem=$(( cpus % 32 ))
+    local parts=() i
+    if (( rem > 0 )); then
+        parts+=("$(printf '%x' $(( (1 << rem) - 1 )))")
+    fi
+    for (( i = 0; i < full_chunks; i++ )); do
+        parts+=("ffffffff")
+    done
+    local IFS=','
+    echo "${parts[*]}"
 }
 
 set_extra_val() {
@@ -43,9 +73,9 @@ set_extra_val() {
 
 get_default_ch() {
     case "$1" in
-        tcppool|stealth) echo 16 ;;
-        kcpmux) echo 4 ;;
-        *) echo 8 ;;
+        tcppool|stealth) echo 64 ;;
+        kcpmux) echo 16 ;;
+        *) echo 32 ;;
     esac
 }
 
@@ -80,6 +110,7 @@ valid_ports_spec() {
 
 save_tunnel_row() {
     local tid="$1" ndir="$2" nproto="$3" nrole="$4" npeer="$5" ntport="$6" nports="$7" nssh="$8" ntok="$9" nextra="${10}"
+    ensure_config_file
     local tmp
     tmp=$(mktemp) || return 1
     local found=0 raw_line
@@ -101,33 +132,297 @@ save_tunnel_row() {
         printf '%s|%s|%s|%s|%s|%s|%s|%s|%s|%s\n' \
             "$tid" "$ndir" "$nproto" "$nrole" "$npeer" "$ntport" "$nports" "$nssh" "$ntok" "$nextra" >> "$tmp"
     fi
-    mv "$tmp" "$CONFIG_FILE"
+    if ! mv -f "$tmp" "$CONFIG_FILE"; then
+        rm -f "$tmp"
+        return 1
+    fi
 }
 
 remove_tunnel_row() {
     local tid="$1"
+    ensure_config_file
     local tmp
     tmp=$(mktemp) || return 1
-    awk -F'|' -v id="$tid" '$1 != id' "$CONFIG_FILE" > "$tmp" && mv "$tmp" "$CONFIG_FILE"
+    if awk -F'|' -v id="$tid" '$1 != id' "$CONFIG_FILE" > "$tmp" && mv -f "$tmp" "$CONFIG_FILE"; then
+        return 0
+    fi
+    rm -f "$tmp"
+    return 1
 }
 
-apply_gre_mtu_hook() {
-    local id="$1" proto="$2" extra="$3"
+# ───────── 10G / 1000+ Online Tuning Helpers ─────────
+
+remove_raw_notrack_for_tunnel() {
+    local id="$1" chain ln
+    for chain in PREROUTING OUTPUT; do
+        while read -r ln; do
+            [[ "$ln" =~ ^[0-9]+$ ]] && iptables -t raw -D "$chain" "$ln" 2>/dev/null || true
+        done < <(iptables -t raw -L "$chain" --line-numbers -n 2>/dev/null \
+            | awk -v tag="neco-notrack-${id}" 'index($0, "/* " tag " */"){print $1}' \
+            | sort -rn)
+    done
+}
+
+apply_raw_notrack_for_tunnel() {
+    local id="$1" dir="$2" proto="$3" role="$4" peer="$5" tport="$6"
+    [[ "$dir" == "direct" ]] || return 0
+    [[ "$proto" == "gre" || "$proto" == "gre-fou" ]] || return 0
+    local cur_ir="${peer%,*}" cur_fo="${peer#*,}" remote_ip=""
+    [[ "$role" == "iran" ]] && remote_ip="$cur_fo" || remote_ip="$cur_ir"
+    [[ -n "$remote_ip" && "$remote_ip" != "any" ]] || return 0
+
+    remove_raw_notrack_for_tunnel "$id"
     if [[ "$proto" == "gre" ]]; then
-        local m
-        m=$(get_extra_val "$extra" mtu "")
-        if [[ "$m" =~ ^[0-9]+$ ]] && (( m >= 576 && m <= 1500 )); then
-            ip link set "neco-${id}" mtu "$m" 2>/dev/null || true
-        fi
+        iptables -t raw -A PREROUTING -s "$remote_ip" -p gre -m comment --comment "neco-notrack-${id}" -j CT --notrack 2>/dev/null || true
+        iptables -t raw -A OUTPUT -d "$remote_ip" -p gre -m comment --comment "neco-notrack-${id}" -j CT --notrack 2>/dev/null || true
+    elif [[ "$proto" == "gre-fou" && "$tport" =~ ^[0-9]+$ && "$tport" -gt 0 ]]; then
+        iptables -t raw -A PREROUTING -s "$remote_ip" -p udp --dport "$tport" -m comment --comment "neco-notrack-${id}" -j CT --notrack 2>/dev/null || true
+        iptables -t raw -A PREROUTING -s "$remote_ip" -p udp --sport "$tport" -m comment --comment "neco-notrack-${id}" -j CT --notrack 2>/dev/null || true
+        iptables -t raw -A OUTPUT -d "$remote_ip" -p udp --dport "$tport" -m comment --comment "neco-notrack-${id}" -j CT --notrack 2>/dev/null || true
+        iptables -t raw -A OUTPUT -d "$remote_ip" -p udp --sport "$tport" -m comment --comment "neco-notrack-${id}" -j CT --notrack 2>/dev/null || true
     fi
 }
 
-apply_all_gre_mtu_hooks() {
-    local _id _dir _proto _role _peer _tport _ports _ssh _tok _extra
-    while IFS='|' read -r _id _dir _proto _role _peer _tport _ports _ssh _tok _extra; do
-        [[ -z "$_id" || "$_id" == \#* ]] && continue
-        apply_gre_mtu_hook "$_id" "$_proto" "$_extra"
-    done < "$CONFIG_FILE"
+apply_nic_10g_tuning() {
+    local iface
+    iface=$(get_default_iface)
+    [[ -n "$iface" && -d "/sys/class/net/${iface}" ]] || return 0
+
+    ip link set dev "$iface" txqueuelen 10000 2>/dev/null || true
+
+    if command -v ethtool >/dev/null 2>&1; then
+        local max_rx max_tx feat
+        max_rx=$(ethtool -g "$iface" 2>/dev/null | awk '/Pre-set maximums:/{f=1;next} /Current hardware settings:/{f=0} f && $1=="RX:"{print $2; exit}')
+        max_tx=$(ethtool -g "$iface" 2>/dev/null | awk '/Pre-set maximums:/{f=1;next} /Current hardware settings:/{f=0} f && $1=="TX:"{print $2; exit}')
+        if [[ "${max_rx:-}" =~ ^[0-9]+$ && "$max_rx" -gt 0 && "${max_tx:-}" =~ ^[0-9]+$ && "$max_tx" -gt 0 ]]; then
+            ethtool -G "$iface" rx "$max_rx" tx "$max_tx" 2>/dev/null || true
+        fi
+
+        # Keep GRO/GSO/TSO & checksums ON; disable LRO
+        for feat in "gro on" "gso on" "tso on" "lro off" "rx on" "tx on"; do
+            # shellcheck disable=SC2086
+            ethtool -K "$iface" $feat 2>/dev/null || true
+        done
+    fi
+
+    if command -v tc >/dev/null 2>&1; then
+        tc qdisc replace dev "$iface" root fq limit 65536 flow_limit 512 buckets 16384 orphan_mask 16383 2>/dev/null || \
+            tc qdisc replace dev "$iface" root fq 2>/dev/null || true
+    fi
+
+    local cpus mask total_flows=65536 queues flow_cnt rx
+    cpus=$(nproc 2>/dev/null || echo 1)
+    mask=$(build_rps_mask "$cpus")
+    sysctl -w net.core.rps_sock_flow_entries="$total_flows" >/dev/null 2>&1 || true
+
+    queues=$(find "/sys/class/net/${iface}/queues" -maxdepth 1 -name 'rx-*' 2>/dev/null | wc -l)
+    if (( queues > 0 )); then
+        flow_cnt=$(( total_flows / queues ))
+        for rx in /sys/class/net/"$iface"/queues/rx-*; do
+            [[ -d "$rx" ]] || continue
+            echo "$mask" > "$rx/rps_cpus" 2>/dev/null || true
+            echo "$flow_cnt" > "$rx/rps_flow_cnt" 2>/dev/null || true
+        done
+    fi
+
+    if command -v systemctl >/dev/null 2>&1 && systemctl list-unit-files irqbalance.service >/dev/null 2>&1; then
+        systemctl enable --now irqbalance >/dev/null 2>&1 || true
+    fi
+}
+
+apply_tunnel_iface_tuning() {
+    local id="$1" proto="$2" extra="$3"
+    local dev="neco-${id}"
+    ip link show "$dev" >/dev/null 2>&1 || return 0
+
+    # Apply MTU for Layer-3 tunnel interfaces
+    if [[ "$proto" == "gre" || "$proto" == "gre-fou" || "$proto" == "icmp" ]]; then
+        local def_m max_m=1500 m
+        def_m=$(get_default_mtu "$proto")
+        [[ "$proto" == "icmp" ]] && max_m=1460
+        m=$(get_extra_val "$extra" mtu "$def_m")
+        if [[ "$m" =~ ^[0-9]+$ ]] && (( m >= 576 && m <= max_m )); then
+            ip link set dev "$dev" mtu "$m" 2>/dev/null || true
+        fi
+    fi
+
+    ip link set dev "$dev" txqueuelen 10000 2>/dev/null || true
+
+    local cpus mask total_flows=65536 rx
+    cpus=$(nproc 2>/dev/null || echo 1)
+    mask=$(build_rps_mask "$cpus")
+    for rx in /sys/class/net/"$dev"/queues/rx-*; do
+        [[ -d "$rx" ]] || continue
+        echo "$mask" > "$rx/rps_cpus" 2>/dev/null || true
+        echo "$total_flows" > "$rx/rps_flow_cnt" 2>/dev/null || true
+    done
+}
+
+apply_all_tunnel_tuning_hooks() {
+    if [[ -f "$CONFIG_FILE" ]]; then
+        local _id _dir _proto _role _peer _tport _ports _ssh _tok _extra
+        while IFS='|' read -r _id _dir _proto _role _peer _tport _ports _ssh _tok _extra; do
+            [[ -z "$_id" || "$_id" == \#* ]] && continue
+            apply_tunnel_iface_tuning "$_id" "$_proto" "$_extra"
+        done < "$CONFIG_FILE"
+    fi
+    apply_nic_10g_tuning
+    if [[ -f "$SYSCTL_10G_FILE" ]]; then
+        sysctl -p "$SYSCTL_10G_FILE" >/dev/null 2>&1 || true
+    fi
+}
+
+apply_service_limits_dropins() {
+    local svc_path svc_name
+    for svc_path in /etc/systemd/system/x-ui.service /etc/systemd/system/xray.service /etc/systemd/system/neco-*.service /lib/systemd/system/x-ui.service /lib/systemd/system/xray.service; do
+        [[ -f "$svc_path" ]] || continue
+        svc_name=$(basename "$svc_path")
+        [[ "$svc_name" == "neco-nic-tune.service" ]] && continue
+        mkdir -p "/etc/systemd/system/${svc_name}.d"
+        cat << 'LIMEOF' > "/etc/systemd/system/${svc_name}.d/99-neco-limits.conf"
+[Service]
+LimitNOFILE=1048576
+TasksMax=65536
+LIMEOF
+    done
+    systemctl daemon-reload 2>/dev/null || true
+}
+
+apply_10g_tuning_menu() {
+    section_header "10G / 1000+ Online Tuning" "بهینه‌سازی کرنل، صف fq، کارت شبکه و سرویس‌ها برای 10Gbps"
+
+    local cur_rtt="100"
+    [[ -f "$RTT_CONF_FILE" ]] && cur_rtt=$(cat "$RTT_CONF_FILE" 2>/dev/null || echo "100")
+
+    echo -e "  ${BOLD}Select RTT Profile (پینگ بین ایران و خارج):${RESET}"
+    echo -e "   ${GREEN}${BOLD}1${RESET} ▸ ${BOLD}Standard (<= 100ms)${RESET}  ${DIM}• rmem/wmem max 64 MB • tcp_rmem/wmem max 32 MB${RESET}"
+    echo -e "   ${YELLOW}${BOLD}2${RESET} ▸ ${BOLD}High RTT (100-200ms)${RESET} ${DIM}• rmem/wmem max 128 MB • tcp_rmem/wmem max 64 MB${RESET}"
+    echo -e "   ${DIM}${BOLD}0${RESET} ▸ Cancel"
+    read -p "  Select [0-2, current profile: ${cur_rtt}ms]: " P_OPT
+
+    local rtt_prof="" sock_max="" tcp_max=""
+    case "$P_OPT" in
+        1) rtt_prof="100"; sock_max=67108864;  tcp_max=33554432 ;;
+        2) rtt_prof="200"; sock_max=134217728; tcp_max=67108864 ;;
+        0|"") return ;;
+        *) echo -e "${RED}  ✗ Invalid option.${RESET}"; return ;;
+    esac
+
+    local ct_max=2097152 ct_buckets=524288
+    local bdir="/root/neco-10g-bak-$(date +%F-%H%M%S)"
+    mkdir -p "$bdir" "$(dirname "$RTT_CONF_FILE")"
+    sysctl -a > "${bdir}/sysctl.before" 2>/dev/null || true
+    iptables-save > "${bdir}/iptables.before" 2>/dev/null || true
+    for oldf in /etc/sysctl.d/99-golden-gre.conf /etc/sysctl.d/99-neco-1k.conf /etc/sysctl.d/99-neco-10g.conf; do
+        [[ -f "$oldf" ]] && mv "$oldf" "${bdir}/$(basename "$oldf")"
+    done
+
+    # Persist kernel modules & conntrack hashsize
+    cat << 'MODEOF' > /etc/modules-load.d/neco-10g.conf
+tcp_bbr
+sch_fq
+nf_conntrack
+fou
+ip_gre
+MODEOF
+    local mod
+    for mod in tcp_bbr sch_fq nf_conntrack fou ip_gre; do
+        modprobe "$mod" 2>/dev/null || true
+    done
+
+    cat << MODPROBEEOF > /etc/modprobe.d/nf_conntrack.conf
+options nf_conntrack hashsize=${ct_buckets}
+MODPROBEEOF
+
+    if sysctl -w net.netfilter.nf_conntrack_buckets="$ct_buckets" >/dev/null 2>&1; then
+        echo -e "${GREEN}  ✓ nf_conntrack_buckets set live to ${ct_buckets}${RESET}"
+    else
+        echo -e "${YELLOW}  [!] nf_conntrack_buckets is read-only now; takes effect after reboot.${RESET}"
+    fi
+
+    echo "$rtt_prof" > "$RTT_CONF_FILE"
+
+    cat << SYSEOF > "$SYSCTL_10G_FILE"
+# === Neco 10Gbps / 1000+ Online Users Kernel Profile (RTT<=${rtt_prof}ms) ===
+
+net.core.default_qdisc = fq
+net.ipv4.tcp_congestion_control = bbr
+net.ipv4.ip_forward = 1
+net.ipv4.conf.all.rp_filter = 2
+net.ipv4.conf.default.rp_filter = 2
+
+# ESnet WAN recommendations (timestamps & SACK ON; tcp_mem left at default)
+net.ipv4.tcp_mtu_probing = 1
+net.ipv4.tcp_timestamps = 1
+net.ipv4.tcp_sack = 1
+net.ipv4.tcp_window_scaling = 1
+net.ipv4.tcp_slow_start_after_idle = 0
+net.ipv4.tcp_no_metrics_save = 1
+net.ipv4.tcp_fastopen = 3
+net.ipv4.tcp_syncookies = 1
+
+# Socket buffers
+net.core.rmem_max = ${sock_max}
+net.core.wmem_max = ${sock_max}
+net.core.rmem_default = 1048576
+net.core.wmem_default = 1048576
+net.core.optmem_max = 1048576
+net.ipv4.tcp_rmem = 4096 87380 ${tcp_max}
+net.ipv4.tcp_wmem = 4096 65536 ${tcp_max}
+net.ipv4.udp_rmem_min = 16384
+net.ipv4.udp_wmem_min = 16384
+
+# Queues, softirq budget & RFS
+net.core.somaxconn = 32768
+net.ipv4.tcp_max_syn_backlog = 32768
+net.core.netdev_max_backlog = 65536
+net.core.netdev_budget = 600
+net.core.netdev_budget_usecs = 4000
+net.core.rps_sock_flow_entries = 65536
+
+# Ports & socket lifecycle
+net.ipv4.ip_local_port_range = 10240 65535
+net.ipv4.tcp_tw_reuse = 1
+net.ipv4.tcp_fin_timeout = 15
+net.ipv4.tcp_max_tw_buckets = 1048576
+net.ipv4.tcp_max_orphans = 262144
+
+# Connection tracking
+net.netfilter.nf_conntrack_max = ${ct_max}
+net.netfilter.nf_conntrack_tcp_timeout_established = 1200
+net.netfilter.nf_conntrack_tcp_timeout_time_wait = 60
+net.netfilter.nf_conntrack_tcp_timeout_fin_wait = 60
+net.netfilter.nf_conntrack_tcp_timeout_close_wait = 30
+net.netfilter.nf_conntrack_udp_timeout = 30
+net.netfilter.nf_conntrack_udp_timeout_stream = 60
+net.netfilter.nf_conntrack_tcp_be_liberal = 1
+
+# File descriptor ceilings
+fs.file-max = 2097152
+fs.nr_open = 2097152
+SYSEOF
+
+    sysctl --system >/dev/null 2>&1 || sysctl -p "$SYSCTL_10G_FILE" >/dev/null 2>&1 || true
+    apply_all_tunnel_tuning_hooks
+    apply_service_limits_dropins
+
+    echo ""
+    read -p "  Apply raw CT --notrack bypass for active direct GRE/GRE-FOU tunnels? [y/N]: " NT_OPT
+    if [[ "$NT_OPT" == "y" || "$NT_OPT" == "Y" ]]; then
+        if [[ -f "$CONFIG_FILE" ]]; then
+            local _id _dir _proto _role _peer _tport _ports _ssh _tok _extra
+            while IFS='|' read -r _id _dir _proto _role _peer _tport _ports _ssh _tok _extra; do
+                [[ -z "$_id" || "$_id" == \#* ]] && continue
+                apply_raw_notrack_for_tunnel "$_id" "$_dir" "$_proto" "$_role" "$_peer" "$_tport"
+            done < "$CONFIG_FILE"
+            command -v netfilter-persistent >/dev/null 2>&1 && netfilter-persistent save >/dev/null 2>&1 || true
+            echo -e "${GREEN}  ✓ CT --notrack rules applied (make sure firewall INPUT does not DROP UNTRACKED).${RESET}"
+        fi
+    fi
+
+    echo ""
+    echo -e "${GREEN}${BOLD}  ✓ 10G / 1000+ tuning applied! Backup saved in ${bdir}${RESET}"
+    echo -e "${DIM}  Note: Restart x-ui/xray when ready so LimitNOFILE=1048576 takes effect on running processes.${RESET}"
 }
 
 apply_tunnel_changes() {
@@ -136,7 +431,7 @@ apply_tunnel_changes() {
     save_tunnel_row "$id" "$dir" "$proto" "$role" "$peer" "$tport" "$ports" "$ssh" "$tok" "$extra"
     rebuild_nat
     apply_single_tunnel "$id" "$dir" "$proto" "$role" "$peer" "$tport" "$tok" "$extra"
-    apply_gre_mtu_hook "$id" "$proto" "$extra"
+    apply_tunnel_iface_tuning "$id" "$proto" "$extra"
     rebuild_nat
 }
 
@@ -193,6 +488,7 @@ show_tunnel_card() {
 # ───────── Main Actions ─────────
 
 add_tunnel() {
+    ensure_config_file
     section_header "Add New Tunnel" "ساخت تانل جدید (انتخاب نوع اتصال Reverse یا Direct)"
     if [[ -s "$CONFIG_FILE" ]]; then
         echo -ne "  ${DIM}Existing IDs: ${YELLOW}"
@@ -218,6 +514,7 @@ add_tunnel() {
         2) wizard_add_direct "$TUN_ID" ;;
         *) wizard_add_reverse "$TUN_ID" ;;
     esac
+    apply_all_tunnel_tuning_hooks
 }
 
 list_tunnels() {
@@ -353,6 +650,7 @@ manage_edit_tunnel_port() {
         echo -e "${RED}  ✗ Invalid port (1-65535).${RESET}"; return
     fi
 
+    remove_raw_notrack_for_tunnel "$id"
     apply_tunnel_changes "$id" "$dir" "$proto" "$role" "$peer" "$IN_TP" "$ports" "$ssh" "$tok" "$extra"
     echo -e "${GREEN}  ✓ Tunnel #${id} port updated -> ${IN_TP}${RESET}"
     echo -e "${YELLOW}  نکته: پورت تانل روی سرور مقابل را هم به ${IN_TP} تغییر بده.${RESET}"
@@ -390,7 +688,6 @@ manage_edit_protocol() {
 
     local new_peer="$peer" new_tport="$tport" new_ports="$ports" new_ssh="$ssh" new_tok="$tok" new_extra=""
 
-    # Peer handling when crossing reverse <-> direct
     if [[ "$dir" != "$new_dir" ]]; then
         if [[ "$new_dir" == "direct" ]]; then
             local in_ir="" in_fo=""
@@ -413,7 +710,6 @@ manage_edit_protocol() {
         fi
     fi
 
-    # Tunnel port
     if [[ "$new_proto" == "gre" || "$new_proto" == "icmp" ]]; then
         new_tport="0"
     else
@@ -426,7 +722,6 @@ manage_edit_protocol() {
         fi
     fi
 
-    # Token or Forward Mode
     if [[ "$new_dir" == "reverse" ]]; then
         local sug_tok
         if [[ "$dir" == "reverse" && -n "$tok" ]]; then
@@ -448,7 +743,6 @@ manage_edit_protocol() {
         fi
     fi
 
-    # User ports on IRAN
     if [[ "$role" == "iran" ]]; then
         local sug_ports="$ports"
         [[ -z "$sug_ports" || "$sug_ports" == "-" ]] && { [[ "$new_dir" == "reverse" ]] && sug_ports="443" || sug_ports="all"; }
@@ -467,12 +761,12 @@ manage_edit_protocol() {
         new_ports="-"
     fi
 
-    # Protocol-specific extras
     if [[ "$new_dir" == "reverse" ]]; then
         if [[ "$role" == "foreign" ]]; then
-            local dch max_ch=32
+            local dch max_ch=128
             dch=$(get_default_ch "$new_proto")
-            [[ "$new_proto" == "tcppool" || "$new_proto" == "stealth" ]] && max_ch=64
+            [[ "$new_proto" == "tcppool" || "$new_proto" == "stealth" ]] && max_ch=512
+            [[ "$new_proto" == "kcpmux" ]] && max_ch=64
             read -p "  Channels / Pool Size [1-${max_ch}, default: ${dch}]: " IN_CH
             IN_CH=$(sanitize_field "${IN_CH:-$dch}")
             if ! [[ "$IN_CH" =~ ^[0-9]+$ ]] || (( IN_CH < 1 || IN_CH > max_ch )); then
@@ -522,13 +816,14 @@ manage_edit_protocol() {
             new_extra="key=${IN_KEY};mtu=${IN_MTU}"
         else
             read -p "  Interface MTU [576-1500, blank for default]: " IN_MTU
-            IN_MTU=$(sanitize_field "$IN_MTU")
+            IN_MTU=$(sanitize_field "${IN_MTU}")
             if [[ "$IN_MTU" =~ ^[0-9]+$ ]] && (( IN_MTU >= 576 && IN_MTU <= 1500 )); then
                 new_extra="mtu=${IN_MTU}"
             fi
         fi
     fi
 
+    remove_raw_notrack_for_tunnel "$id"
     apply_tunnel_changes "$id" "$new_dir" "$new_proto" "$role" "$new_peer" "$new_tport" "$new_ports" "$new_ssh" "$new_tok" "$new_extra"
     echo -e "${GREEN}${BOLD}  ✓ Tunnel #${id} switched to ${new_dir^^}:${new_proto^^}!${RESET}"
     echo -e "${YELLOW}  نکته: همین پروتکل و مشخصات را روی سرور مقابل هم ست کن:${RESET}"
@@ -537,7 +832,7 @@ manage_edit_protocol() {
         [[ "$new_proto" == "wsmux" ]] && echo -e "  ${YELLOW}  WS Path: $(get_extra_val "$new_extra" path /ws)${RESET}"
         [[ "$new_proto" == "kcpmux" ]] && echo -e "  ${YELLOW}  KCP Mode: $(get_extra_val "$new_extra" mode fast) | MTU: $(get_extra_val "$new_extra" mtu 1350)${RESET}"
     elif [[ "$new_proto" == "icmp" ]]; then
-        echo -e "  ${YELLOW}  ICMP Key: $(get_extra_val "$new_extra" key)${RESET}"
+        echo -e "  ${YELLOW}  ICMP Key: $(get_extra_val "$new_extra" key "")${RESET}"
     fi
 }
 
@@ -582,10 +877,12 @@ manage_edit_channels() {
         return
     fi
 
-    local min_c=1 max_c=32 lbl="Mux Channels" def_c
+    local min_c=1 max_c=128 lbl="Mux Channels" def_c
     def_c=$(get_default_ch "$proto")
     if [[ "$proto" == "tcppool" || "$proto" == "stealth" ]]; then
-        min_c=2; max_c=64; lbl="Idle Pool Size"
+        min_c=2; max_c=512; lbl="Idle Pool Size"
+    elif [[ "$proto" == "kcpmux" ]]; then
+        min_c=1; max_c=64
     fi
 
     local cur_c
@@ -628,6 +925,7 @@ manage_edit_peer() {
     fi
 
     [[ "$new_peer" == "$peer" ]] && { echo -e "${DIM}  No change.${RESET}"; return; }
+    remove_raw_notrack_for_tunnel "$id"
     apply_tunnel_changes "$id" "$dir" "$proto" "$role" "$new_peer" "$tport" "$ports" "$ssh" "$tok" "$extra"
     echo -e "${GREEN}  ✓ Peer IP updated -> ${new_peer}${RESET}"
 }
@@ -710,13 +1008,13 @@ manage_tunnel() {
     echo -e "${YELLOW}  ▸ Enter Tunnel ID to manage:${RESET}"
     read -p "  > " TID
     TID=$(sanitize_field "$TID")
-    if ! [[ "$TID" =~ ^[0-9]+$ ]] || ! grep -q "^${TID}|" "$CONFIG_FILE"; then
+    if ! [[ "$TID" =~ ^[0-9]+$ ]] || ! grep -q "^${TID}|" "$CONFIG_FILE" 2>/dev/null; then
         echo -e "${RED}  ✗ Tunnel ID '${TID}' not found.${RESET}"; return
     fi
 
     while true; do
         local row
-        row=$(grep "^${TID}|" "$CONFIG_FILE" | head -n1)
+        row=$(grep "^${TID}|" "$CONFIG_FILE" 2>/dev/null | head -n1)
         if [[ -z "$row" ]]; then
             echo -e "${YELLOW}  [!] Tunnel #${TID} no longer exists.${RESET}"
             return
@@ -771,6 +1069,7 @@ manage_tunnel() {
             11)
                 read -p "  Delete Tunnel #${id} permanently? [y/N]: " CONF
                 if [[ "$CONF" == "y" || "$CONF" == "Y" ]]; then
+                    remove_raw_notrack_for_tunnel "$id"
                     stop_tunnel_runtime "$id"
                     remove_tunnel_row "$id"
                     rebuild_nat
@@ -789,7 +1088,7 @@ test_tunnel_health() {
     list_tunnels || return
     read -p "  Enter Tunnel ID to test: " TID
     TID=$(sanitize_field "$TID")
-    if ! [[ "$TID" =~ ^[0-9]+$ ]] || ! grep -q "^${TID}|" "$CONFIG_FILE"; then
+    if ! [[ "$TID" =~ ^[0-9]+$ ]] || ! grep -q "^${TID}|" "$CONFIG_FILE" 2>/dev/null; then
         echo -e "${RED}  ✗ Not found.${RESET}"; return
     fi
     local id dir proto role peer tport ports ssh tok extra
@@ -804,18 +1103,19 @@ test_tunnel_health() {
 }
 
 restart_all_services() {
-    section_header "Restart All Services" "ری‌استارت تمام تانل‌ها و سرویس آپلود فیک"
-    local id rest
-    while IFS='|' read -r id rest; do
-        [[ -z "$id" || "$id" == \#* ]] && continue
-        stop_tunnel_runtime "$id"
-    done < "$CONFIG_FILE"
+    section_header "Restart All Services" "ری‌استارت تمام تانل‌ها و اعمال مجدد تیونینگ 10G"
+    if [[ -f "$CONFIG_FILE" ]]; then
+        local id rest
+        while IFS='|' read -r id rest; do
+            [[ -z "$id" || "$id" == \#* ]] && continue
+            stop_tunnel_runtime "$id"
+        done < "$CONFIG_FILE"
+    fi
     if [[ -s "$CONFIG_FILE" ]]; then
         apply_all_tunnels
-        apply_all_gre_mtu_hooks
     fi
-    [[ -f "$RATIO_CONF" ]] && install_ratio_service
-    echo -e "${GREEN}${BOLD}  ✓ All services restarted!${RESET}"
+    apply_all_tunnel_tuning_hooks
+    echo -e "${GREEN}${BOLD}  ✓ All tunnels restarted and 10G tuning re-applied!${RESET}"
 }
 
 delete_tunnel() {
@@ -825,15 +1125,22 @@ delete_tunnel() {
     if [[ "$DEL_ID" == "all" ]]; then
         read -p "  Delete ALL tunnels permanently? [y/N]: " CONF
         [[ "$CONF" != "y" && "$CONF" != "Y" ]] && { echo -e "${DIM}  Cancelled.${RESET}"; return; }
-        local id rest
-        while IFS='|' read -r id rest; do [[ -n "$id" && "$id" != \#* ]] && stop_tunnel_runtime "$id"; done < "$CONFIG_FILE"
+        if [[ -f "$CONFIG_FILE" ]]; then
+            local id rest
+            while IFS='|' read -r id rest; do
+                [[ -n "$id" && "$id" != \#* ]] || continue
+                remove_raw_notrack_for_tunnel "$id"
+                stop_tunnel_runtime "$id"
+            done < "$CONFIG_FILE"
+        fi
         : > "$CONFIG_FILE"
         rebuild_nat
         echo -e "${GREEN}  ✓ All tunnels deleted.${RESET}"
     else
-        if ! [[ "$DEL_ID" =~ ^[0-9]+$ ]] || ! grep -q "^${DEL_ID}|" "$CONFIG_FILE"; then
+        if ! [[ "$DEL_ID" =~ ^[0-9]+$ ]] || ! grep -q "^${DEL_ID}|" "$CONFIG_FILE" 2>/dev/null; then
             echo -e "${RED}  ✗ Not found.${RESET}"; return
         fi
+        remove_raw_notrack_for_tunnel "$DEL_ID"
         stop_tunnel_runtime "$DEL_ID"
         remove_tunnel_row "$DEL_ID"
         rebuild_nat
@@ -845,7 +1152,7 @@ delete_tunnel() {
 
 if [[ "$1" == "--restore" ]]; then
     apply_all_tunnels
-    apply_all_gre_mtu_hooks
+    apply_all_tunnel_tuning_hooks
     exit 0
 fi
 
@@ -857,22 +1164,22 @@ while true; do
     echo -e "   ${GREEN}${BOLD}2${RESET} ▸ ${BOLD}Manage Tunnel${RESET}          ${DIM}• مدیریت کامل تانل (پورت، پروتکل، MTU، کانال، IP، توکن و...)${RESET}"
     echo -e "   ${CYAN}${BOLD}3${RESET} ▸ ${BOLD}List Tunnels${RESET}           ${DIM}• نمایش وضعیت و آمار لحظه‌ای${RESET}"
     echo -e "   ${CYAN}${BOLD}4${RESET} ▸ ${BOLD}Test & Diagnostics${RESET}     ${DIM}• تست اتصال، پینگ و سلامت تانل${RESET}"
-    echo -e "   ${YELLOW}${BOLD}5${RESET} ▸ ${BOLD}Restart All Services${RESET}   ${DIM}• ری‌استارت کامل تانل‌ها و Ratio${RESET}"
-    echo -e "   ${GREEN}${BOLD}9${RESET} ▸ ${BOLD}Smart TCP Fake Upload${RESET}  ${DIM}• آپلود فیک هوشمند (Ratio Keeper)${RESET}"
-    echo -e "   ${RED}${BOLD}10${RESET} ▸ ${BOLD}Delete Tunnel${RESET}         ${DIM}• حذف سریع تکی یا همگانی${RESET}"
+    echo -e "   ${YELLOW}${BOLD}5${RESET} ▸ ${BOLD}Restart All Services${RESET}   ${DIM}• ری‌استارت کامل تمام تانل‌ها + تیونینگ 10G${RESET}"
+    echo -e "   ${MAGENTA}${BOLD}6${RESET} ▸ ${BOLD}Apply 10G / 1000+ Tune${RESET} ${DIM}• تیونینگ کرنل، صف fq، RPS/RFS، Limits و CT --notrack${RESET}"
+    echo -e "   ${RED}${BOLD}7${RESET} ▸ ${BOLD}Delete Tunnel${RESET}          ${DIM}• حذف سریع تکی یا همگانی${RESET}"
     echo -e "   ${DIM}${BOLD}0${RESET} ▸ ${DIM}Exit${RESET}"
     echo -e "${DIM}  ────────────────────────────────────────────────${RESET}"
     read -p "  Select an option: " CHOICE
     case "$CHOICE" in
-        1)  add_tunnel ;;
-        2)  manage_tunnel ;;
-        3)  list_tunnels ;;
-        4)  test_tunnel_health ;;
-        5)  restart_all_services ;;
-        9)  manage_fake_upload ;;
-        10) delete_tunnel ;;
-        0)  exit 0 ;;
-        *)  echo -e "${RED}  ✗ Invalid selection.${RESET}" ;;
+        1) add_tunnel ;;
+        2) manage_tunnel ;;
+        3) list_tunnels ;;
+        4) test_tunnel_health ;;
+        5) restart_all_services ;;
+        6) apply_10g_tuning_menu ;;
+        7) delete_tunnel ;;
+        0) exit 0 ;;
+        *) echo -e "${RED}  ✗ Invalid selection.${RESET}" ;;
     esac
     echo ""
 done
