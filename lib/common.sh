@@ -19,6 +19,8 @@ RATIO_STATS="/run/neco-ratio.stats"
 BIN_PATH="/usr/local/bin/neco-gre"
 TCP_BIN="/usr/local/sbin/neco-tcp"
 KCP_BIN="/usr/local/sbin/neco-kcp"
+STEALTH_BIN="/usr/local/sbin/neco-stealth"
+ICMP_BIN="/usr/local/sbin/neco-icmp"
 RATIO_BIN="/usr/local/sbin/neco-ratio.py"
 SERVICE_FILE="/etc/systemd/system/neco-gre.service"
 RATIO_SERVICE="/etc/systemd/system/neco-ratio.service"
@@ -26,9 +28,6 @@ LIMITS_SYSCTL="/etc/sysctl.d/99-neco-limits.conf"
 
 mkdir -p "$CONFIG_DIR" /etc/sysctl.d
 touch "$CONFIG_FILE"
-
-# Config format (v2):
-# ID|DIR(reverse/direct)|PROTO(tcpmux/wsmux/kcpmux/gre/gre-fou)|ROLE(iran/foreign)|PEER|TUN_PORT|PORTS|SSH_PORT|TOKEN_OR_MODE|EXTRA
 
 get_extra_val() {
     local extra="$1" key="$2" def="${3:-}"
@@ -98,12 +97,12 @@ show_banner() {
     rbadge=$(get_ratio_banner_badge)
 
     echo -e "${CYAN}${BOLD}"
-    echo "  ╭────────────────────────────────────────────────"
-    echo "  │  ⚡ NECO TUNNEL MANAGER (Modular v2)"
-    echo "  │  ${DIM}Reverse: TCP-MUX • WS-MUX • KCP | Direct: GRE • FOU${RESET}${CYAN}${BOLD}"
-    echo "  ├────────────────────────────────────────────────"
+    echo "  ╭────────────────────────────────────────────────────"
+    echo "  │  ⚡ NECO TUNNEL MANAGER (Modular v2.5)"
+    echo "  │  ${DIM}Rev: TCP/WS/KCP/POOL/STEALTH | Dir: GRE/FOU/ICMP${RESET}${CYAN}${BOLD}"
+    echo "  ├────────────────────────────────────────────────────"
     echo -e "  │  ${GREEN}● Active: ${active_tuns}/${total_tuns}${RESET}  ${DIM}|${RESET}  ${rbadge}  ${DIM}|${RESET}  ${BLUE}Auto-Reboot: ON${RESET}${CYAN}${BOLD}"
-    echo "  ╰────────────────────────────────────────────────"
+    echo "  ╰────────────────────────────────────────────────────"
     echo -e "${RESET}"
 }
 
@@ -173,9 +172,8 @@ stop_tunnel_runtime() {
     local id="$1"
     [[ -z "$id" ]] && return 0
 
-    # Stop both new neco-rev and legacy neco-tcp services
     local svc
-    for svc in "neco-rev-${id}.service" "neco-tcp-${id}.service"; do
+    for svc in "neco-rev-${id}.service" "neco-tcp-${id}.service" "neco-icmp-${id}.service"; do
         if [[ -f "/etc/systemd/system/${svc}" ]]; then
             systemctl stop "$svc" >/dev/null 2>&1 || true
             systemctl disable "$svc" >/dev/null 2>&1 || true
@@ -212,7 +210,7 @@ rebuild_nat() {
     local has_iran=0 has_masq=0
     local id dir proto role peer tport ports ssh tok extra
 
-    # Pass 1: Bypass transport ports FIRST so catch-all rules never hijack tunnel traffic
+    # Pass 1: Bypass transport traffic FIRST
     while IFS='|' read -r id dir proto role peer tport ports ssh tok extra; do
         [[ -z "$id" || "$id" == \#* ]] && continue
         [[ "$role" != "iran" ]] && continue
@@ -230,6 +228,8 @@ rebuild_nat() {
             local ip_fo="${peer#*,}"
             if [[ "$proto" == "gre-fou" ]]; then
                 iptables -t nat -I PREROUTING 1 -s "$ip_fo" -p udp --dport "$tport" -m comment --comment "neco-nat-bypass-${id}" -j RETURN
+            elif [[ "$proto" == "icmp" ]]; then
+                iptables -t nat -I PREROUTING 1 -s "$ip_fo" -p icmp -m comment --comment "neco-nat-bypass-${id}" -j RETURN
             else
                 iptables -t nat -I PREROUTING 1 -s "$ip_fo" -p gre -m comment --comment "neco-nat-bypass-${id}" -j RETURN
             fi
@@ -286,7 +286,7 @@ rebuild_nat() {
         fi
     done < "$CONFIG_FILE"
 
-    # Pass 5: Scoped MASQUERADE for Direct GRE/FOU
+    # Pass 5: Scoped MASQUERADE for Direct interfaces
     if [[ "$has_iran" == "1" ]]; then
         sysctl -w net.ipv4.ip_forward=1 >/dev/null
         if [[ "$has_masq" == "1" ]]; then
