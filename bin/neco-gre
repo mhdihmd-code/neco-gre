@@ -1,0 +1,219 @@
+#!/bin/bash
+
+APP_DIR="/opt/neco-gre"
+source "$APP_DIR/lib/common.sh"
+source "$APP_DIR/lib/ratio.sh"
+source "$APP_DIR/lib/direct.sh"
+source "$APP_DIR/lib/reverse.sh"
+
+add_tunnel() {
+    section_header "Add New Tunnel" "ساخت تانل جدید (انتخاب نوع اتصال Reverse یا Direct)"
+    if [[ -s "$CONFIG_FILE" ]]; then
+        echo -ne "  ${DIM}Existing IDs: ${YELLOW}"
+        awk -F'|' 'NF && $1!~/^#/{printf "%s ", $1}' "$CONFIG_FILE"
+        echo -e "${RESET}"
+    fi
+
+    echo -e "  ${BOLD}1) Tunnel ID [1-224]:${RESET}"
+    read -p "  > " TUN_ID
+    if ! [[ "$TUN_ID" =~ ^[1-9][0-9]*$ ]] || (( TUN_ID > 224 )); then
+        echo -e "${RED}  ✗ Invalid Tunnel ID (1-224).${RESET}"; return
+    fi
+    if grep -q "^${TUN_ID}|" "$CONFIG_FILE"; then
+        echo -e "${RED}  ✗ Tunnel ID ${TUN_ID} already exists.${RESET}"; return
+    fi
+
+    echo ""
+    echo -e "  ${BOLD}Select Tunnel Architecture:${RESET}"
+    echo -e "   ${GREEN}${BOLD}1${RESET} ▸ ${BOLD}Reverse Tunnel${RESET} ${DIM}• TCP-MUX • WS-MUX • KCP-MUX (خارج ➔ ایران)${RESET}"
+    echo -e "   ${YELLOW}${BOLD}2${RESET} ▸ ${BOLD}Direct Tunnel${RESET}  ${DIM}• GRE-FOU • Plain GRE (لایه ۳ مستقیم)${RESET}"
+    read -p "  Select [1-2, default: 1]: " ARCH
+    case "$ARCH" in
+        2) wizard_add_direct "$TUN_ID" ;;
+        *) wizard_add_reverse "$TUN_ID" ;;
+    esac
+}
+
+list_tunnels() {
+    section_header "Configured Tunnels" "لیست تانل‌های فعال و تنظیم‌شده"
+    if [[ ! -s "$CONFIG_FILE" ]]; then
+        echo -e "${YELLOW}  [!] No tunnels configured yet.${RESET}"
+        return 1
+    fi
+
+    local id dir proto role peer tport ports ssh tok extra
+    while IFS='|' read -r id dir proto role peer tport ports ssh tok extra; do
+        [[ -z "$id" || "$id" == \#* ]] && continue
+        local state_txt="${RED}○ DOWN${RESET}"
+        is_tunnel_active "$id" "$dir" && state_txt="${GREEN}● UP${RESET}"
+        local role_txt="${YELLOW}FOREIGN${RESET}"
+        [[ "$role" == "iran" ]] && role_txt="${CYAN}IRAN${RESET}"
+
+        echo -e "  ${CYAN}╭─${RESET} ${BOLD}Tunnel #${id}${RESET}  ${DIM}|${RESET}  ${MAGENTA}${dir^^}:${proto^^}${RESET}  ${DIM}|${RESET}  ${role_txt}  ${DIM}|${RESET}  ${state_txt}"
+        if [[ "$dir" == "reverse" ]]; then
+            local st_f="/run/neco-rev-${id}.stats" ach="0" ac="0" rtt=""
+            if [[ -f "$st_f" ]]; then
+                ach=$(awk -F= '$1=="active_channels"{print $2}' "$st_f")
+                ac=$(awk -F= '$1=="active_conns"{print $2}' "$st_f")
+                rtt=$(awk -F= '$1=="last_rtt_ms"{print $2}' "$st_f")
+            fi
+            if [[ "$role" == "iran" ]]; then
+                echo -e "  ${CYAN}│${RESET}  ${BOLD}Listen :${RESET} :${tport} (Allow: ${peer})  ${DIM}|  User Ports: ${GREEN}${ports}${RESET}"
+                echo -e "  ${CYAN}│${RESET}  ${BOLD}Status :${RESET} Channels ${GREEN}${ach}${RESET}  ${DIM}|  Streams: ${YELLOW}${ac}${DIM}  |  Token: ${tok}${RESET}"
+            else
+                local tch=$(get_extra_val "$extra" ch 8)
+                echo -e "  ${CYAN}│${RESET}  ${BOLD}Target :${RESET} ${peer}:${tport}  ${DIM}|  Token: ${tok}${RESET}"
+                echo -e "  ${CYAN}│${RESET}  ${BOLD}Status :${RESET} Channels ${GREEN}${ach}/${tch}${RESET}  ${DIM}|  Streams: ${YELLOW}${ac}${DIM}  |  RTT: ${CYAN}${rtt:-0}ms${RESET}"
+            fi
+        else
+            local octet=$(get_subnet_octet "$id")
+            echo -e "  ${CYAN}│${RESET}  ${BOLD}IPs    :${RESET} ${peer/,/ ⇄ }  ${DIM}|  Net: 132.168.${octet}.0/30${RESET}"
+            echo -e "  ${CYAN}│${RESET}  ${BOLD}Config :${RESET} Mode ${YELLOW}${tok}${RESET}  ${DIM}|  Port: ${tport}  |  User Ports: ${GREEN}${ports}${RESET}"
+        fi
+        echo -e "  ${CYAN}╰────────────────────────────────────────────────${RESET}"
+    done < "$CONFIG_FILE"
+    echo ""
+    return 0
+}
+
+edit_ports() {
+    list_tunnels || return
+    section_header "Edit User Ports" "ویرایش پورت‌های فوروارد (فقط روی سرور ایران)"
+    read -p "  Enter Tunnel ID: " TID
+    grep -q "^${TID}|" "$CONFIG_FILE" || { echo -e "${RED}  ✗ Not found.${RESET}"; return; }
+    local id dir proto role peer tport ports ssh tok extra
+    IFS='|' read -r id dir proto role peer tport ports ssh tok extra <<< "$(grep "^${TID}|" "$CONFIG_FILE")"
+    [[ "$role" != "iran" ]] && { echo -e "${YELLOW}  [!] Only configurable on IRAN server.${RESET}"; return; }
+
+    echo -e "  Current Ports: ${YELLOW}${ports}${RESET} (SSH: ${ssh})"
+    read -p "  New Ports (e.g. 443,8443 or 1000:2000 or all): " NP
+    NP=${NP// /}; [[ -z "$NP" ]] && return
+    if [[ "$NP" == "all" ]]; then
+        read -p "  SSH Port to protect [current: ${ssh}]: " NS; ssh=${NS:-$ssh}
+    fi
+
+    local TMP=$(mktemp) c_id c_d c_pr c_r c_pe c_tp c_po c_s c_t c_ex
+    while IFS='|' read -r c_id c_d c_pr c_r c_pe c_tp c_po c_s c_t c_ex; do
+        [[ -z "$c_id" ]] && continue
+        if [[ "$c_id" == "$TID" ]]; then
+            echo "${c_id}|${c_d}|${c_pr}|${c_r}|${c_pe}|${c_tp}|${NP}|${ssh}|${c_t}|${c_ex}" >> "$TMP"
+        else
+            echo "${c_id}|${c_d}|${c_pr}|${c_r}|${c_pe}|${c_tp}|${c_po}|${c_s}|${c_t}|${c_ex}" >> "$TMP"
+        fi
+    done < "$CONFIG_FILE"
+    mv "$TMP" "$CONFIG_FILE"
+    rebuild_nat
+    echo -e "${GREEN}  ✓ Ports updated -> ${NP}${RESET}"
+}
+
+edit_peer_or_channels() {
+    list_tunnels || return
+    section_header "Edit Peer IP / Channels" "تغییر آدرس سرور مقابل یا تعداد کانال‌های مالتی‌پلکس"
+    read -p "  Enter Tunnel ID: " TID
+    grep -q "^${TID}|" "$CONFIG_FILE" || { echo -e "${RED}  ✗ Not found.${RESET}"; return; }
+    local id dir proto role peer tport ports ssh tok extra
+    IFS='|' read -r id dir proto role peer tport ports ssh tok extra <<< "$(grep "^${TID}|" "$CONFIG_FILE")"
+
+    read -p "  New Peer/IP [current: ${peer}]: " N_PEER; peer=${N_PEER:-$peer}
+    read -p "  New Tunnel Port [current: ${tport}]: " N_TP; tport=${N_TP:-$tport}
+    if [[ "$dir" == "reverse" && "$role" == "foreign" ]]; then
+        local cur_ch=$(get_extra_val "$extra" ch 8)
+        read -p "  New Mux Channels 1-32 [current: ${cur_ch}]: " N_CH
+        if [[ "$N_CH" =~ ^[0-9]+$ ]] && (( N_CH >= 1 && N_CH <= 32 )); then
+            if [[ "$extra" == *"ch="* ]]; then
+                extra=$(echo "$extra" | sed -E "s/ch=[0-9]+/ch=${N_CH}/")
+            else
+                extra="ch=${N_CH}${extra:+;$extra}"
+            fi
+        fi
+    fi
+
+    local TMP=$(mktemp) c_id c_d c_pr c_r c_pe c_tp c_po c_s c_t c_ex
+    while IFS='|' read -r c_id c_d c_pr c_r c_pe c_tp c_po c_s c_t c_ex; do
+        [[ -z "$c_id" ]] && continue
+        if [[ "$c_id" == "$TID" ]]; then
+            echo "${c_id}|${c_d}|${c_pr}|${c_r}|${peer}|${tport}|${c_po}|${c_s}|${c_t}|${extra}" >> "$TMP"
+        else
+            echo "${c_id}|${c_d}|${c_pr}|${c_r}|${c_pe}|${c_tp}|${c_po}|${c_s}|${c_t}|${c_ex}" >> "$TMP"
+        fi
+    done < "$CONFIG_FILE"
+    mv "$TMP" "$CONFIG_FILE"
+
+    rebuild_nat
+    apply_single_tunnel "$id" "$dir" "$proto" "$role" "$peer" "$tport" "$tok" "$extra"
+    rebuild_nat
+    echo -e "${GREEN}  ✓ Tunnel #${TID} updated and restarted.${RESET}"
+}
+
+test_tunnel_health() {
+    list_tunnels || return
+    read -p "  Enter Tunnel ID to test: " TID
+    grep -q "^${TID}|" "$CONFIG_FILE" || { echo -e "${RED}  ✗ Not found.${RESET}"; return; }
+    local id dir proto role peer tport ports ssh tok extra
+    IFS='|' read -r id dir proto role peer tport ports ssh tok extra <<< "$(grep "^${TID}|" "$CONFIG_FILE")"
+
+    section_header "Diagnostics for Tunnel #${id}" "نتیجه تست و وضعیت لحظه‌ای"
+    if [[ "$dir" == "reverse" ]]; then
+        test_reverse_tunnel "$id" "$proto" "$role" "$peer" "$tport" "$tok" "$extra"
+    else
+        test_direct_tunnel "$id" "$proto" "$role"
+    fi
+}
+
+restart_all_services() {
+    section_header "Restart All Services" "ری‌استارت تمام تانل‌ها و سرویس آپلود فیک"
+    local id rest
+    while IFS='|' read -r id rest; do
+        [[ -z "$id" || "$id" == \#* ]] && continue
+        stop_tunnel_runtime "$id"
+    done < "$CONFIG_FILE"
+    [[ -s "$CONFIG_FILE" ]] && apply_all_tunnels
+    [[ -f "$RATIO_CONF" ]] && install_ratio_service
+    echo -e "${GREEN}${BOLD}  ✓ All services restarted!${RESET}"
+}
+
+delete_tunnel() {
+    list_tunnels || return
+    read -p "  Enter Tunnel ID or all: " DEL_ID
+    if [[ "$DEL_ID" == "all" ]]; then
+        local id rest
+        while IFS='|' read -r id rest; do [[ -n "$id" ]] && stop_tunnel_runtime "$id"; done < "$CONFIG_FILE"
+        > "$CONFIG_FILE"; rebuild_nat; echo -e "${GREEN}  ✓ All tunnels deleted.${RESET}"
+    else
+        grep -q "^${DEL_ID}|" "$CONFIG_FILE" || { echo -e "${RED}  ✗ Not found.${RESET}"; return; }
+        stop_tunnel_runtime "$DEL_ID"
+        grep -v "^${DEL_ID}|" "$CONFIG_FILE" > "${CONFIG_FILE}.tmp" && mv "${CONFIG_FILE}.tmp" "$CONFIG_FILE"
+        rebuild_nat; echo -e "${GREEN}  ✓ Tunnel #${DEL_ID} deleted.${RESET}"
+    fi
+}
+
+[[ "$1" == "--restore" ]] && { apply_all_tunnels; exit 0; }
+setup_persistence
+
+while true; do
+    show_banner
+    echo -e "   ${CYAN}${BOLD}1${RESET} ▸ ${BOLD}Add New Tunnel${RESET}       ${DIM}• Reverse (TCP/WS/KCP) یا Direct (GRE/FOU)${RESET}"
+    echo -e "   ${CYAN}${BOLD}2${RESET} ▸ ${BOLD}Edit User Ports${RESET}      ${DIM}• ویرایش پورت‌های کانفیگ کاربران${RESET}"
+    echo -e "   ${CYAN}${BOLD}3${RESET} ▸ ${BOLD}Edit Peer / Channels${RESET} ${DIM}• تغییر آی‌پی، پورت تانل یا تعداد کانال${RESET}"
+    echo -e "   ${CYAN}${BOLD}4${RESET} ▸ ${BOLD}List Tunnels${RESET}         ${DIM}• نمایش وضعیت و آمار لحظه‌ای${RESET}"
+    echo -e "   ${CYAN}${BOLD}5${RESET} ▸ ${BOLD}Test & Diagnostics${RESET}   ${DIM}• تست اتصال، پینگ و سلامت تانل${RESET}"
+    echo -e "   ${YELLOW}${BOLD}6${RESET} ▸ ${BOLD}Restart All Services${RESET} ${DIM}• ری‌استارت کامل تانل‌ها و Ratio${RESET}"
+    echo -e "   ${GREEN}${BOLD}9${RESET} ▸ ${BOLD}Smart TCP Fake Upload${RESET}${DIM}• آپلود فیک هوشمند (Ratio Keeper)${RESET}"
+    echo -e "   ${RED}${BOLD}10${RESET} ▸ ${BOLD}Delete Tunnel${RESET}        ${DIM}• حذف تانل${RESET}"
+    echo -e "   ${DIM}${BOLD}0${RESET} ▸ ${DIM}Exit${RESET}"
+    echo -e "${DIM}  ────────────────────────────────────────────────${RESET}"
+    read -p "  Select an option: " CHOICE
+    case "$CHOICE" in
+        1) add_tunnel ;;
+        2) edit_ports ;;
+        3) edit_peer_or_channels ;;
+        4) list_tunnels ;;
+        5) test_tunnel_health ;;
+        6) restart_all_services ;;
+        9) manage_fake_upload ;;
+        10) delete_tunnel ;;
+        0) exit 0 ;;
+        *) echo -e "${RED}  ✗ Invalid selection.${RESET}" ;;
+    esac
+    echo ""
+done
