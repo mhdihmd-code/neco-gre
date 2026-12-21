@@ -40,7 +40,7 @@ mkdir -p "$CONF_DIR"
 touch "$CONF_FILE"
 
 # Format in tunnels.conf:
-# ID|ROLE|IP_IRAN|IP_FOREIGN|PORTS|SSH_PORT|FWD_MODE|SUBNET
+# ID|ROLE|IP_IRAN|IP_FOREIGN|PORTS|SSH_PORT|FWD_MODE
 
 # ───────── Helpers ─────────
 
@@ -50,45 +50,10 @@ sanitize() {
     echo "${v// /}"
 }
 
-valid_subnet_prefix() {
-    local s="${1:-}"
-    if [[ "$s" =~ ^([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})$ ]]; then
-        local o1="${BASH_REMATCH[1]}" o2="${BASH_REMATCH[2]}" o3="${BASH_REMATCH[3]}"
-        (( o1 >= 1 && o1 <= 223 && o2 >= 0 && o2 <= 255 && o3 >= 0 && o3 <= 255 )) && return 0
-    fi
-    return 1
-}
-
-gen_random_subnet() {
-    local extra_file="${1:-}" a b sub esc tries=0
-    while (( tries < 250 )); do
-        a=$(( 20 + RANDOM % 230 ))
-        [[ "$a" == "66" ]] && continue
-        b=$(( 1 + RANDOM % 254 ))
-        sub="10.${a}.${b}"
-        esc="${sub//./\\.}"
-        if grep -Eq "\|${esc}$" "$CONF_FILE" 2>/dev/null; then
-            tries=$((tries + 1)); continue
-        fi
-        if [[ -n "$extra_file" ]] && grep -Eq "\|${esc}$" "$extra_file" 2>/dev/null; then
-            tries=$((tries + 1)); continue
-        fi
-        if ip -4 addr show 2>/dev/null | grep -Fq " ${sub}."; then
-            tries=$((tries + 1)); continue
-        fi
-        echo "$sub"
-        return 0
-    done
-    echo "10.$(( 20 + RANDOM % 230 )).$(( 1 + RANDOM % 254 ))"
-}
-
-resolve_subnet() {
-    local id="${1:-1}" sub="${2:-}"
-    if [[ -n "$sub" ]] && valid_subnet_prefix "$sub"; then
-        echo "$sub"
-    else
-        echo "10.200.$((29 + id))"
-    fi
+get_subnet() {
+    local id="${1:-1}"
+    [[ "$id" =~ ^[0-9]+$ ]] || id=1
+    echo "10.214.${id}"
 }
 
 detect_public_ip() {
@@ -146,8 +111,8 @@ section_header() {
 }
 
 show_banner() {
-    local total=0 active=0 ir_cnt=0 fo_cnt=0 id role ip_ir ip_fo ports ssh mode subnet
-    while IFS='|' read -r id role ip_ir ip_fo ports ssh mode subnet; do
+    local total=0 active=0 ir_cnt=0 fo_cnt=0 id role ip_ir ip_fo ports ssh mode _extra
+    while IFS='|' read -r id role ip_ir ip_fo ports ssh mode _extra; do
         [[ -z "$id" || "$id" == \#* ]] && continue
         total=$((total + 1))
         [[ "$role" == "iran" ]] && ir_cnt=$((ir_cnt + 1)) || fo_cnt=$((fo_cnt + 1))
@@ -165,7 +130,7 @@ show_banner() {
 }
 
 save_tunnel_row() {
-    local tid="$1" nrole="$2" nir="$3" nfo="$4" nports="$5" nssh="$6" nmode="$7" nsub="$8"
+    local tid="$1" nrole="$2" nir="$3" nfo="$4" nports="$5" nssh="$6" nmode="$7"
     local tmp found=0 raw_line
     tmp=$(mktemp) || return 1
     while IFS= read -r raw_line || [[ -n "$raw_line" ]]; do
@@ -175,14 +140,14 @@ save_tunnel_row() {
             continue
         fi
         if [[ "${raw_line%%|*}" == "$tid" ]]; then
-            printf '%s|%s|%s|%s|%s|%s|%s|%s\n' "$tid" "$nrole" "$nir" "$nfo" "$nports" "$nssh" "$nmode" "$nsub" >> "$tmp"
+            printf '%s|%s|%s|%s|%s|%s|%s\n' "$tid" "$nrole" "$nir" "$nfo" "$nports" "$nssh" "$nmode" >> "$tmp"
             found=1
         else
             printf '%s\n' "$raw_line" >> "$tmp"
         fi
     done < "$CONF_FILE"
     if [[ "$found" == "0" ]]; then
-        printf '%s|%s|%s|%s|%s|%s|%s|%s\n' "$tid" "$nrole" "$nir" "$nfo" "$nports" "$nssh" "$nmode" "$nsub" >> "$tmp"
+        printf '%s|%s|%s|%s|%s|%s|%s\n' "$tid" "$nrole" "$nir" "$nfo" "$nports" "$nssh" "$nmode" >> "$tmp"
     fi
     mv -f "$tmp" "$CONF_FILE" || { rm -f "$tmp"; return 1; }
 }
@@ -209,8 +174,9 @@ del_rules_by_tag() {
 # ───────── Peer One-Line Command Generator ─────────
 
 print_peer_setup_cmd() {
-    local id="$1" local_role="$2" ip_ir="$3" ip_fo="$4" mode="$5" subnet="$6" force_flag="${7:-0}"
-    local peer_role="foreign" peer_label="سرور خارج (${ip_fo})" extra_args=""
+    local id="$1" local_role="$2" ip_ir="$3" ip_fo="$4" mode="$5" force_flag="${6:-0}"
+    local subnet peer_role="foreign" peer_label="سرور خارج (${ip_fo})" extra_args=""
+    subnet=$(get_subnet "$id")
     if [[ "$local_role" == "foreign" ]]; then
         peer_role="iran"
         peer_label="سرور ایران (${ip_ir})"
@@ -219,8 +185,8 @@ print_peer_setup_cmd() {
     local f_arg=""
     [[ "$force_flag" == "1" ]] && f_arg=" --force"
 
-    local cmd_full="bash <(curl -fsSL ${INSTALL_URL}) --quick --id ${id} --role ${peer_role} --iran ${ip_ir} --foreign ${ip_fo} --subnet ${subnet}${extra_args} --mode ${mode}${f_arg}"
-    local cmd_local="neco-gre --quick --id ${id} --role ${peer_role} --iran ${ip_ir} --foreign ${ip_fo} --subnet ${subnet}${extra_args} --mode ${mode}${f_arg}"
+    local cmd_full="bash <(curl -fsSL ${INSTALL_URL}) --quick --id ${id} --role ${peer_role} --iran ${ip_ir} --foreign ${ip_fo}${extra_args} --mode ${mode}${f_arg}"
+    local cmd_local="neco-gre --quick --id ${id} --role ${peer_role} --iran ${ip_ir} --foreign ${ip_fo}${extra_args} --mode ${mode}${f_arg}"
 
     echo ""
     echo -e "  ${GREEN}${BOLD}╭─ 🚀 دستور نصب و کانفیگ خودکار روی ${peer_label} ─────────${RESET}"
@@ -248,7 +214,6 @@ stop_tunnel_runtime() {
     ip link set "$dev" down 2>/dev/null || true
     ip link del "$dev" 2>/dev/null || ip tunnel del "$dev" 2>/dev/null || true
 
-    # Flush any policy routing rules linked to this tunnel's table regardless of old subnet
     ip rule show 2>/dev/null | awk -v t="lookup ${tbl}" 'index($0, t){gsub(":", "", $1); print $1}' | while read -r prio; do
         [[ -n "$prio" ]] && ip rule del priority "$prio" 2>/dev/null || true
     done
@@ -256,14 +221,14 @@ stop_tunnel_runtime() {
 }
 
 start_tunnel_runtime() {
-    local id="$1" role="$2" ip_ir="$3" ip_fo="$4" ports="$5" ssh="$6" mode="$7" subnet="$8"
-    subnet=$(resolve_subnet "$id" "$subnet")
-    local dev="neco-${id}"
-    local ir_tun="${subnet}.2"
-    local fo_tun="${subnet}.1"
-    local tbl=$((1000 + id))
-    local tag="neco-tun-${id}"
-    local bind_ip
+    local id="$1" role="$2" ip_ir="$3" ip_fo="$4" ports="$5" ssh="$6" mode="$7"
+    local subnet dev ir_tun fo_tun tbl tag bind_ip
+    subnet=$(get_subnet "$id")
+    dev="neco-${id}"
+    ir_tun="${subnet}.2"
+    fo_tun="${subnet}.1"
+    tbl=$((1000 + id))
+    tag="neco-tun-${id}"
 
     stop_tunnel_runtime "$id"
     modprobe ip_gre 2>/dev/null || true
@@ -315,10 +280,10 @@ rebuild_nat() {
     del_rules_by_tag "neco-nat-" "prefix"
 
     local has_iran=0 has_foreign=0
-    local id role ip_ir ip_fo ports ssh mode subnet
+    local id role ip_ir ip_fo ports ssh mode _extra
 
     # Pass 1: Bypass GRE transport packets FIRST
-    while IFS='|' read -r id role ip_ir ip_fo ports ssh mode subnet; do
+    while IFS='|' read -r id role ip_ir ip_fo ports ssh mode _extra; do
         [[ -z "$id" || "$id" == \#* ]] && continue
         if [[ "$role" == "iran" ]]; then
             has_iran=1
@@ -337,7 +302,7 @@ rebuild_nat() {
 
         # Pass 2: Protect SSH ports
         local all_ssh=() sp
-        while IFS='|' read -r id role ip_ir ip_fo ports ssh mode subnet; do
+        while IFS='|' read -r id role ip_ir ip_fo ports ssh mode _extra; do
             [[ -z "$id" || "$id" == \#* || "$role" != "iran" ]] && continue
             while read -r sp; do [[ -n "$sp" ]] && all_ssh+=("$sp"); done < <(get_protected_ssh_ports "${ssh:-22}")
         done < "$CONF_FILE"
@@ -346,10 +311,9 @@ rebuild_nat() {
         done
 
         # Pass 3: Specific ports FIRST
-        while IFS='|' read -r id role ip_ir ip_fo ports ssh mode subnet; do
+        while IFS='|' read -r id role ip_ir ip_fo ports ssh mode _extra; do
             [[ -z "$id" || "$id" == \#* || "$role" != "iran" ]] && continue
-            subnet=$(resolve_subnet "$id" "$subnet")
-            local fo_tun="${subnet}.1"
+            local fo_tun="$(get_subnet "$id").1"
             if [[ "$ports" != "all" && -n "$ports" && "$ports" != "-" ]]; then
                 local arr p
                 IFS=',' read -ra arr <<< "${ports// /}"
@@ -362,17 +326,16 @@ rebuild_nat() {
         done < "$CONF_FILE"
 
         # Pass 4: Catch-all (all) tunnels LAST
-        while IFS='|' read -r id role ip_ir ip_fo ports ssh mode subnet; do
+        while IFS='|' read -r id role ip_ir ip_fo ports ssh mode _extra; do
             [[ -z "$id" || "$id" == \#* || "$role" != "iran" ]] && continue
-            subnet=$(resolve_subnet "$id" "$subnet")
-            local fo_tun="${subnet}.1"
+            local fo_tun="$(get_subnet "$id").1"
             if [[ "$ports" == "all" || -z "$ports" ]]; then
                 iptables -t nat -A PREROUTING ! -i neco-+ -m comment --comment "neco-nat-all-${id}" -j DNAT --to-destination "$fo_tun"
             fi
         done < "$CONF_FILE"
 
         # Pass 5: Scoped MASQUERADE per tunnel when mode=masquerade
-        while IFS='|' read -r id role ip_ir ip_fo ports ssh mode subnet; do
+        while IFS='|' read -r id role ip_ir ip_fo ports ssh mode _extra; do
             [[ -z "$id" || "$id" == \#* || "$role" != "iran" ]] && continue
             if [[ "${mode:-masquerade}" == "masquerade" ]]; then
                 iptables -t nat -A POSTROUTING -o "neco-${id}" -m comment --comment "neco-nat-masq-${id}" -j MASQUERADE
@@ -382,11 +345,10 @@ rebuild_nat() {
 }
 
 apply_all() {
-    local id role ip_ir ip_fo ports ssh mode subnet ok=0
-    while IFS='|' read -r id role ip_ir ip_fo ports ssh mode subnet; do
+    local id role ip_ir ip_fo ports ssh mode _extra ok=0
+    while IFS='|' read -r id role ip_ir ip_fo ports ssh mode _extra; do
         [[ -z "$id" || "$id" == \#* ]] && continue
-        subnet=$(resolve_subnet "$id" "$subnet")
-        start_tunnel_runtime "$id" "$role" "$ip_ir" "$ip_fo" "$ports" "$ssh" "$mode" "$subnet" && ok=$((ok + 1))
+        start_tunnel_runtime "$id" "$role" "$ip_ir" "$ip_fo" "$ports" "$ssh" "$mode" && ok=$((ok + 1))
     done < "$CONF_FILE"
     rebuild_nat
     echo -e "${GREEN}${BOLD}  ✓ همه‌چیز اعمال شد (${ok} تانل فعال).${RESET}"
@@ -414,7 +376,7 @@ EOT
 # ───────── Quick Auto-Join CLI Mode (--quick) ─────────
 
 run_quick_mode() {
-    local q_id="" q_role="" q_ir="" q_fo="" q_ports="" q_ssh="22" q_mode="masquerade" q_sub="" q_force=0
+    local q_id="" q_role="" q_ir="" q_fo="" q_ports="" q_ssh="22" q_mode="masquerade" q_force=0
 
     while [[ $# -gt 0 ]]; do
         case "$1" in
@@ -422,7 +384,6 @@ run_quick_mode() {
             --role)    q_role=$(sanitize "${2:-}"); shift 2 ;;
             --iran)    q_ir=$(sanitize "${2:-}"); shift 2 ;;
             --foreign) q_fo=$(sanitize "${2:-}"); shift 2 ;;
-            --subnet)  q_sub=$(sanitize "${2:-}"); shift 2 ;;
             --ports)   q_ports=$(sanitize "${2:-}"); shift 2 ;;
             --ssh)     q_ssh=$(sanitize "${2:-}"); shift 2 ;;
             --mode)    q_mode=$(sanitize "${2:-}"); shift 2 ;;
@@ -440,14 +401,6 @@ run_quick_mode() {
     if [[ -z "$q_ir" || -z "$q_fo" ]]; then
         echo -e "${RED}  ✗ Both --iran and --foreign IPs are required.${RESET}"; exit 1
     fi
-    if [[ -n "$q_sub" ]]; then
-        if ! valid_subnet_prefix "$q_sub"; then
-            echo -e "${RED}  ✗ Invalid --subnet (expected e.g. 10.142.83).${RESET}"; exit 1
-        fi
-    else
-        q_sub=$(resolve_subnet "$q_id" "")
-    fi
-
     [[ "$q_mode" != "realip" ]] && q_mode="masquerade"
     if [[ "$q_role" == "iran" ]]; then
         q_ports="${q_ports:-all}"
@@ -481,15 +434,17 @@ run_quick_mode() {
     fi
 
     setup_persistence
-    save_tunnel_row "$q_id" "$q_role" "$q_ir" "$q_fo" "$q_ports" "$q_ssh" "$q_mode" "$q_sub"
-    start_tunnel_runtime "$q_id" "$q_role" "$q_ir" "$q_fo" "$q_ports" "$q_ssh" "$q_mode" "$q_sub" || exit 1
+    save_tunnel_row "$q_id" "$q_role" "$q_ir" "$q_fo" "$q_ports" "$q_ssh" "$q_mode"
+    start_tunnel_runtime "$q_id" "$q_role" "$q_ir" "$q_fo" "$q_ports" "$q_ssh" "$q_mode" || exit 1
     rebuild_nat
 
-    local peer_tun="${q_sub}.1"
-    [[ "$q_role" == "foreign" ]] && peer_tun="${q_sub}.2"
+    local subnet peer_tun
+    subnet=$(get_subnet "$q_id")
+    peer_tun="${subnet}.1"
+    [[ "$q_role" == "foreign" ]] && peer_tun="${subnet}.2"
 
     echo ""
-    echo -e "${GREEN}${BOLD}  ✓ تانل #${q_id} (${q_role^^} • neco-${q_id} • ${q_sub}.0/30) با موفقیت نصب و راه‌اندازی شد!${RESET}"
+    echo -e "${GREEN}${BOLD}  ✓ تانل #${q_id} (${q_role^^} • neco-${q_id} • ${subnet}.0/30) با موفقیت نصب و راه‌اندازی شد!${RESET}"
     echo -e "${DIM}  [*] تست پینگ به سمت مقابل (${peer_tun})...${RESET}"
     if ping -c 3 -W 2 "$peer_tun"; then
         echo -e "\n${GREEN}${BOLD}  ✓ اتصال بین ایران و خارج کاملاً برقرار است!${RESET}"
@@ -503,7 +458,7 @@ run_quick_mode() {
 # ───────── Interactive Menu Actions ─────────
 
 add_tunnel() {
-    section_header "Add New Tunnel" "ساخت تانل جدید Plain GRE + آی‌پی لوکال رندوم تمیز + لینک سرور مقابل"
+    section_header "Add New Tunnel" "ساخت تانل جدید Plain GRE + ساخت خودکار دستور نصب سرور مقابل"
 
     echo -e "  ${DIM}راهنمای چندتانله:${RESET}"
     echo -e "  ${DIM}• یک ایران ➔ چند خارج: روی همین ایران برای هر خارج یک ID جدا و پورت‌های جدا بده.${RESET}"
@@ -520,7 +475,7 @@ add_tunnel() {
         done
     fi
 
-    read -p "  1) Tunnel ID [1-224, پیشنهادی: ${next_id}]: " TUN_ID
+    read -p "  1) Tunnel ID [1-224, پیشنهادی: ${next_id} => 10.214.${next_id}.0/30]: " TUN_ID
     TUN_ID=$(sanitize "${TUN_ID:-$next_id}")
     if ! [[ "$TUN_ID" =~ ^[1-9][0-9]*$ ]] || (( TUN_ID > 224 )); then
         echo -e "${RED}  ✗ شناسه تانل باید بین 1 تا 224 باشد.${RESET}"; return
@@ -562,17 +517,8 @@ add_tunnel() {
 
     [[ -z "$IP_IR" || -z "$IP_FO" ]] && { echo -e "${RED}  ✗ آی‌پی‌ها نباید خالی باشند.${RESET}"; return; }
 
-    local def_sub SUBNET
-    def_sub=$(gen_random_subnet)
     echo ""
-    read -p "  5) Local Subnet [رندوم تمیز: ${def_sub} => ${def_sub}.0/30 | Enter = تایید]: " IN_SUB
-    SUBNET=$(sanitize "${IN_SUB:-$def_sub}")
-    if ! valid_subnet_prefix "$SUBNET"; then
-        echo -e "${RED}  ✗ فرمت ساب‌نت نامعتبر است (مثال درست: 10.142.83).${RESET}"; return
-    fi
-
-    echo ""
-    echo -e "  ${BOLD}6) فوروارد مود (Forward Mode):${RESET}"
+    echo -e "  ${BOLD}5) فوروارد مود (Forward Mode):${RESET}"
     echo -e "   ${GREEN}${BOLD}1${RESET} ▸ ${BOLD}Masquerade${RESET} ${DIM}• پیش‌فرض (ساده و پایدار)${RESET}"
     echo -e "   ${CYAN}${BOLD}2${RESET} ▸ ${BOLD}Real IP${RESET}    ${DIM}• حفظ آی‌پی واقعی کاربر (سازگار با چند ایران به یک خارج)${RESET}"
     read -p "  Select [1-2, default: 1]: " M_OPT
@@ -589,27 +535,27 @@ add_tunnel() {
             awk -F'|' '$2=="iran"{printf "    • Tunnel #%s (%s) => Ports: %s\n", $1, $4, $5}' "$CONF_FILE"
             echo -e "  ${DIM}برای خارج جدید پورت یا رنج جداگانه بده (مثلاً: 8443,2083 یا 20000:25000).${RESET}"
         fi
-        read -p "  7) پورت‌های فوروارد (مثال: 443,8443 یا 10000:20000 یا all) [default: all]: " IN_P
+        read -p "  6) پورت‌های فوروارد (مثال: 443,8443 یا 10000:20000 یا all) [default: all]: " IN_P
         PORTS=$(sanitize "${IN_P:-all}")
         if ! valid_ports_spec "$PORTS"; then
             echo -e "${RED}  ✗ فرمت پورت نامعتبر است.${RESET}"; return
         fi
         local det_ssh
         det_ssh=$(get_protected_ssh_ports "22" | tail -n1)
-        read -p "  8) پورت SSH برای محافظت [default: ${det_ssh}]: " IN_SSH
+        read -p "  7) پورت SSH برای محافظت [default: ${det_ssh}]: " IN_SSH
         SSH_PORT=$(sanitize "${IN_SSH:-$det_ssh}")
     fi
 
-    save_tunnel_row "$TUN_ID" "$ROLE" "$IP_IR" "$IP_FO" "$PORTS" "$SSH_PORT" "$MODE" "$SUBNET"
-    if ! start_tunnel_runtime "$TUN_ID" "$ROLE" "$IP_IR" "$IP_FO" "$PORTS" "$SSH_PORT" "$MODE" "$SUBNET"; then
+    save_tunnel_row "$TUN_ID" "$ROLE" "$IP_IR" "$IP_FO" "$PORTS" "$SSH_PORT" "$MODE"
+    if ! start_tunnel_runtime "$TUN_ID" "$ROLE" "$IP_IR" "$IP_FO" "$PORTS" "$SSH_PORT" "$MODE"; then
         local tmp
         tmp=$(mktemp) && awk -F'|' -v id="$TUN_ID" '$1 != id' "$CONF_FILE" > "$tmp" && mv -f "$tmp" "$CONF_FILE"
         return
     fi
     rebuild_nat
-    echo -e "${GREEN}${BOLD}  ✓ تانل neco-${TUN_ID} با ساب‌نت رندوم ${SUBNET}.0/30 فعال شد!${RESET}"
+    echo -e "${GREEN}${BOLD}  ✓ تانل neco-${TUN_ID} ($(get_subnet "$TUN_ID").0/30) روی این سرور فعال شد!${RESET}"
 
-    print_peer_setup_cmd "$TUN_ID" "$ROLE" "$IP_IR" "$IP_FO" "$MODE" "$SUBNET" 0
+    print_peer_setup_cmd "$TUN_ID" "$ROLE" "$IP_IR" "$IP_FO" "$MODE" 0
 }
 
 list_tunnels() {
@@ -619,10 +565,10 @@ list_tunnels() {
         return 1
     fi
 
-    local id role ip_ir ip_fo ports ssh mode subnet st count=0
-    while IFS='|' read -r id role ip_ir ip_fo ports ssh mode subnet; do
+    local id role ip_ir ip_fo ports ssh mode _extra subnet st count=0
+    while IFS='|' read -r id role ip_ir ip_fo ports ssh mode _extra; do
         [[ -z "$id" || "$id" == \#* ]] && continue
-        subnet=$(resolve_subnet "$id" "$subnet")
+        subnet=$(get_subnet "$id")
         ip link show "neco-${id}" >/dev/null 2>&1 && st="${GREEN}● UP${RESET}" || st="${RED}○ DOWN${RESET}"
         echo -e "  ${CYAN}╭─${RESET} ${BOLD}Tunnel #${id}${RESET} ${DIM}(neco-${id})${RESET}  |  ${YELLOW}${role^^}${RESET}  |  ${st}"
         echo -e "  ${CYAN}│${RESET}  Public: ${ip_ir} ⇄ ${ip_fo}"
@@ -641,23 +587,21 @@ show_peer_cmd_menu() {
     if ! grep -q "^${TID}|" "$CONF_FILE"; then
         echo -e "${RED}  ✗ تانل پیدا نشد.${RESET}"; return
     fi
-    local id role ip_ir ip_fo ports ssh mode subnet
-    IFS='|' read -r id role ip_ir ip_fo ports ssh mode subnet <<< "$(grep "^${TID}|" "$CONF_FILE" | head -n1)"
-    subnet=$(resolve_subnet "$id" "$subnet")
-    print_peer_setup_cmd "$id" "$role" "$ip_ir" "$ip_fo" "$mode" "$subnet" 0
+    local id role ip_ir ip_fo ports ssh mode _extra
+    IFS='|' read -r id role ip_ir ip_fo ports ssh mode _extra <<< "$(grep "^${TID}|" "$CONF_FILE" | head -n1)"
+    print_peer_setup_cmd "$id" "$role" "$ip_ir" "$ip_fo" "$mode" 0
 }
 
 bulk_update() {
-    section_header "Bulk Update" "تغییر دسته‌ای IP سرور ایران/خارج، Forward Mode و آی‌پی لوکال رندوم"
+    section_header "Bulk Update" "تغییر دسته‌ای IP سرور ایران/خارج و Forward Mode روی همه تانل‌ها"
     [[ ! -s "$CONF_FILE" ]] && { echo -e "${YELLOW}  [!] هیچ تانلی برای آپدیت وجود ندارد.${RESET}"; return; }
 
-    echo -e "   ${CYAN}${BOLD}1${RESET} ▸ ${BOLD}Change IRAN IP (All)${RESET}         ${DIM}• تغییر IP سرور ایران روی همه تانل‌ها${RESET}"
-    echo -e "   ${YELLOW}${BOLD}2${RESET} ▸ ${BOLD}Change FOREIGN IP (All)${RESET}      ${DIM}• تغییر IP سرور خارج روی همه تانل‌ها${RESET}"
-    echo -e "   ${GREEN}${BOLD}3${RESET} ▸ ${BOLD}Change Forward Mode (All)${RESET}    ${DIM}• تغییر دسته‌ای masquerade / realip${RESET}"
-    echo -e "   ${MAGENTA}${BOLD}4${RESET} ▸ ${BOLD}Randomize Local IPs (All)${RESET}    ${DIM}• تخصیص آی‌پی لوکال رندوم جدید به همه تانل‌ها${RESET}"
-    echo -e "   ${BLUE}${BOLD}5${RESET} ▸ ${BOLD}Rebuild All Tunnels${RESET}          ${DIM}• ری‌استارت و اعمال مجدد همه تانل‌ها${RESET}"
+    echo -e "   ${CYAN}${BOLD}1${RESET} ▸ ${BOLD}Change IRAN IP (All)${RESET}      ${DIM}• تغییر IP سرور ایران روی همه تانل‌ها${RESET}"
+    echo -e "   ${YELLOW}${BOLD}2${RESET} ▸ ${BOLD}Change FOREIGN IP (All)${RESET}   ${DIM}• تغییر IP سرور خارج روی همه تانل‌ها${RESET}"
+    echo -e "   ${GREEN}${BOLD}3${RESET} ▸ ${BOLD}Change Forward Mode (All)${RESET} ${DIM}• تغییر دسته‌ای masquerade / realip${RESET}"
+    echo -e "   ${BLUE}${BOLD}4${RESET} ▸ ${BOLD}Rebuild All Tunnels${RESET}        ${DIM}• ری‌استارت و اعمال مجدد همه تانل‌ها${RESET}"
     echo -e "   ${DIM}${BOLD}0${RESET} ▸ ${DIM}Back${RESET}"
-    read -p "  Select [0-5]: " B_OPT
+    read -p "  Select [0-4]: " B_OPT
 
     local new_val="" show_cmds=0
     case "$B_OPT" in
@@ -682,31 +626,27 @@ bulk_update() {
             show_cmds=1
             ;;
         4)
-            show_cmds=1
-            ;;
-        5)
             apply_all
             return
             ;;
         *) return ;;
     esac
 
-    local tmp id role ip_ir ip_fo ports ssh mode subnet
+    local tmp raw_line id role ip_ir ip_fo ports ssh mode _extra
     tmp=$(mktemp) || return
-    while IFS='|' read -r id role ip_ir ip_fo ports ssh mode subnet; do
-        [[ -z "$id" ]] && continue
-        if [[ "$id" == \#* ]]; then
-            printf '%s\n' "$id" >> "$tmp"
+    while IFS= read -r raw_line || [[ -n "$raw_line" ]]; do
+        [[ -z "$raw_line" ]] && continue
+        if [[ "$raw_line" == \#* ]]; then
+            printf '%s\n' "$raw_line" >> "$tmp"
             continue
         fi
-        subnet=$(resolve_subnet "$id" "$subnet")
+        IFS='|' read -r id role ip_ir ip_fo ports ssh mode _extra <<< "$raw_line"
         case "$B_OPT" in
             1) ip_ir="$new_val" ;;
             2) ip_fo="$new_val" ;;
             3) mode="$new_val" ;;
-            4) subnet=$(gen_random_subnet "$tmp") ;;
         esac
-        printf '%s|%s|%s|%s|%s|%s|%s|%s\n' "$id" "$role" "$ip_ir" "$ip_fo" "$ports" "$ssh" "$mode" "$subnet" >> "$tmp"
+        printf '%s|%s|%s|%s|%s|%s|%s\n' "$id" "$role" "$ip_ir" "$ip_fo" "$ports" "$ssh" "$mode" >> "$tmp"
     done < "$CONF_FILE"
     mv -f "$tmp" "$CONF_FILE" || { rm -f "$tmp"; return; }
 
@@ -716,10 +656,9 @@ bulk_update() {
         echo ""
         read -p "  دستورهای آپدیت خودکار برای سرور(های) مقابل نمایش داده شوند؟ [Y/n]: " SC
         if [[ "$SC" != "n" && "$SC" != "N" ]]; then
-            while IFS='|' read -r id role ip_ir ip_fo ports ssh mode subnet; do
+            while IFS='|' read -r id role ip_ir ip_fo ports ssh mode _extra; do
                 [[ -z "$id" || "$id" == \#* ]] && continue
-                subnet=$(resolve_subnet "$id" "$subnet")
-                print_peer_setup_cmd "$id" "$role" "$ip_ir" "$ip_fo" "$mode" "$subnet" 1
+                print_peer_setup_cmd "$id" "$role" "$ip_ir" "$ip_fo" "$mode" 1
             done < "$CONF_FILE"
         fi
     fi
@@ -733,14 +672,12 @@ edit_single_tunnel() {
         echo -e "${RED}  ✗ تانل پیدا نشد.${RESET}"; return
     fi
 
-    local id role ip_ir ip_fo ports ssh mode subnet
-    IFS='|' read -r id role ip_ir ip_fo ports ssh mode subnet <<< "$(grep "^${TID}|" "$CONF_FILE" | head -n1)"
-    subnet=$(resolve_subnet "$id" "$subnet")
+    local id role ip_ir ip_fo ports ssh mode _extra
+    IFS='|' read -r id role ip_ir ip_fo ports ssh mode _extra <<< "$(grep "^${TID}|" "$CONF_FILE" | head -n1)"
 
     echo ""
     read -p "  New IRAN IP [current: ${ip_ir}]: " n_ir
     read -p "  New FOREIGN IP [current: ${ip_fo}]: " n_fo
-    read -p "  New Local Subnet [current: ${subnet} | type 'r' for random]: " n_sub
     echo -e "   ${GREEN}1${RESET} ▸ masquerade   ${CYAN}2${RESET} ▸ realip   ${DIM}(Enter = بدون تغییر: ${mode})${RESET}"
     read -p "  Forward Mode: " n_m
     local n_ports="$ports" n_ssh="$ssh"
@@ -756,23 +693,14 @@ edit_single_tunnel() {
 
     ip_ir=$(sanitize "${n_ir:-$ip_ir}")
     ip_fo=$(sanitize "${n_fo:-$ip_fo}")
-    n_sub=$(sanitize "$n_sub")
-    if [[ "$n_sub" == "r" || "$n_sub" == "R" ]]; then
-        subnet=$(gen_random_subnet)
-    elif [[ -n "$n_sub" ]]; then
-        if ! valid_subnet_prefix "$n_sub"; then
-            echo -e "${RED}  ✗ فرمت ساب‌نت نامعتبر است.${RESET}"; return
-        fi
-        subnet="$n_sub"
-    fi
     [[ "$n_m" == "1" ]] && mode="masquerade"
     [[ "$n_m" == "2" ]] && mode="realip"
 
-    save_tunnel_row "$id" "$role" "$ip_ir" "$ip_fo" "$n_ports" "$n_ssh" "$mode" "$subnet"
-    start_tunnel_runtime "$id" "$role" "$ip_ir" "$ip_fo" "$n_ports" "$n_ssh" "$mode" "$subnet"
+    save_tunnel_row "$id" "$role" "$ip_ir" "$ip_fo" "$n_ports" "$n_ssh" "$mode"
+    start_tunnel_runtime "$id" "$role" "$ip_ir" "$ip_fo" "$n_ports" "$n_ssh" "$mode"
     rebuild_nat
-    echo -e "${GREEN}  ✓ تانل #${id} ویرایش و مجدداً اعمال شد (${subnet}.0/30).${RESET}"
-    print_peer_setup_cmd "$id" "$role" "$ip_ir" "$ip_fo" "$mode" "$subnet" 1
+    echo -e "${GREEN}  ✓ تانل #${id} ویرایش و مجدداً اعمال شد.${RESET}"
+    print_peer_setup_cmd "$id" "$role" "$ip_ir" "$ip_fo" "$mode" 1
 }
 
 test_tunnel() {
@@ -782,9 +710,9 @@ test_tunnel() {
     if ! grep -q "^${TID}|" "$CONF_FILE"; then
         echo -e "${RED}  ✗ تانل پیدا نشد.${RESET}"; return
     fi
-    local id role ip_ir ip_fo ports ssh mode subnet peer_ip
-    IFS='|' read -r id role ip_ir ip_fo ports ssh mode subnet <<< "$(grep "^${TID}|" "$CONF_FILE" | head -n1)"
-    subnet=$(resolve_subnet "$id" "$subnet")
+    local id role ip_ir ip_fo ports ssh mode _extra subnet peer_ip
+    IFS='|' read -r id role ip_ir ip_fo ports ssh mode _extra <<< "$(grep "^${TID}|" "$CONF_FILE" | head -n1)"
+    subnet=$(get_subnet "$id")
     peer_ip="${subnet}.1"
     [[ "$role" == "foreign" ]] && peer_ip="${subnet}.2"
 
@@ -835,10 +763,10 @@ setup_persistence
 
 while true; do
     show_banner
-    echo -e "   ${CYAN}${BOLD}1${RESET} ▸ ${BOLD}Add New Tunnel${RESET}          ${DIM}• ساخت تانل جدید + ساب‌نت رندوم + لینک سرور مقابل${RESET}"
-    echo -e "   ${GREEN}${BOLD}2${RESET} ▸ ${BOLD}Bulk Update${RESET}             ${DIM}• تغییر دسته‌ای IP ایران/خارج، مود و آی‌پی لوکال${RESET}"
+    echo -e "   ${CYAN}${BOLD}1${RESET} ▸ ${BOLD}Add New Tunnel${RESET}          ${DIM}• ساخت تانل جدید + لینک نصب خودکار سرور مقابل${RESET}"
+    echo -e "   ${GREEN}${BOLD}2${RESET} ▸ ${BOLD}Bulk Update${RESET}             ${DIM}• تغییر دسته‌ای IP ایران/خارج و Forward Mode${RESET}"
     echo -e "   ${MAGENTA}${BOLD}3${RESET} ▸ ${BOLD}Peer Setup Link${RESET}         ${DIM}• دریافت مجدد دستور نصب تک‌خطی سرور مقابل${RESET}"
-    echo -e "   ${CYAN}${BOLD}4${RESET} ▸ ${BOLD}Edit Single Tunnel${RESET}      ${DIM}• ویرایش تکی یک تانل (IP، لوکال، پورت، مود)${RESET}"
+    echo -e "   ${CYAN}${BOLD}4${RESET} ▸ ${BOLD}Edit Single Tunnel${RESET}      ${DIM}• ویرایش تکی یک تانل (IP، پورت، مود)${RESET}"
     echo -e "   ${BLUE}${BOLD}5${RESET} ▸ ${BOLD}List Tunnels${RESET}            ${DIM}• نمایش لیست و وضعیت تانل‌ها${RESET}"
     echo -e "   ${YELLOW}${BOLD}6${RESET} ▸ ${BOLD}Ping / Test Tunnel${RESET}      ${DIM}• تست اتصال داخل تانل${RESET}"
     echo -e "   ${RED}${BOLD}7${RESET} ▸ ${BOLD}Delete Tunnel${RESET}           ${DIM}• حذف تکی یا همگانی${RESET}"
