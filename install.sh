@@ -40,7 +40,7 @@ mkdir -p "$CONF_DIR"
 touch "$CONF_FILE"
 
 # Format in tunnels.conf:
-# ID|ROLE|IP_IRAN|IP_FOREIGN|PORTS|FWD_MODE
+# ID|ROLE|IP_IRAN|IP_FOREIGN|PORTS|FWD_MODE (snat | realip)
 
 # ───────── Helpers ─────────
 
@@ -70,12 +70,6 @@ detect_public_ip() {
     echo "$ip"
 }
 
-get_bind_ip_for() {
-    local remote="$1" fallback="$2" src=""
-    src=$(ip -4 route get "$remote" 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="src"){print $(i+1); exit}}')
-    echo "${src:-$fallback}"
-}
-
 valid_ports_spec() {
     local spec="${1// /}"
     [[ -z "$spec" || "$spec" == "all" || "$spec" == "ALL" || "$spec" == "-" ]] && return 1
@@ -102,7 +96,7 @@ normalize_mode() {
     if [[ "$m" =~ ^[0-9]+$ && -n "$extra" ]]; then
         m="$extra"
     fi
-    [[ "$m" == "realip" ]] && echo "realip" || echo "masquerade"
+    [[ "$m" == "realip" ]] && echo "realip" || echo "snat"
 }
 
 section_header() {
@@ -209,7 +203,7 @@ print_peer_setup_cmd() {
     echo -e "  ${GREEN}${BOLD}╰──────────────────────────────────────────────────────${RESET}"
 }
 
-# ───────── Core Tunnel Engine (Classic Plain GRE) ─────────
+# ───────── Core Tunnel Engine (Exact Raw Classic GRE) ─────────
 
 stop_tunnel_runtime() {
     local id="$1"
@@ -218,7 +212,7 @@ stop_tunnel_runtime() {
 
     del_rules_by_tag "neco-tun-${id}" "exact"
     ip link set "$dev" down 2>/dev/null || true
-    ip link del "$dev" 2>/dev/null || ip tunnel del "$dev" 2>/dev/null || true
+    ip tunnel del "$dev" 2>/dev/null || true
 
     ip rule show 2>/dev/null | awk -v t="lookup ${tbl}" 'index($0, t){gsub(":", "", $1); print $1}' | while read -r prio; do
         [[ -n "$prio" ]] && ip rule del priority "$prio" 2>/dev/null || true
@@ -228,50 +222,33 @@ stop_tunnel_runtime() {
 
 start_tunnel_runtime() {
     local id="$1" role="$2" ip_ir="$3" ip_fo="$4" ports="$5" mode="$6"
-    local subnet dev ir_tun fo_tun tbl tag bind_ip
+    local subnet dev ir_tun fo_tun tbl
     subnet=$(get_subnet "$id")
     dev="neco-${id}"
     ir_tun="${subnet}.2"
     fo_tun="${subnet}.1"
     tbl=$((1000 + id))
-    tag="neco-tun-${id}"
 
     stop_tunnel_runtime "$id"
-    modprobe ip_gre 2>/dev/null || true
 
     if [[ "$role" == "iran" ]]; then
-        bind_ip=$(get_bind_ip_for "$ip_fo" "$ip_ir")
-        echo -e "${CYAN}  [*] Starting IRAN GRE ${dev} (${ir_tun}/30 ➔ ${ip_fo})...${RESET}"
-        if ! ip tunnel add "$dev" mode gre local "$bind_ip" remote "$ip_fo" ttl 255; then
+        echo -e "${CYAN}  [*] Running config for IRAN server (${dev} • ${ir_tun}/30)...${RESET}"
+        if ! ip tunnel add "$dev" mode gre local "$ip_ir" remote "$ip_fo" ttl 255; then
             echo -e "${RED}  ✗ خطا در ساخت ${dev}! بررسی کن تانل دیگری دقیقاً با همین IP مقصد (${ip_fo}) وجود نداشته باشد.${RESET}"
             return 1
         fi
         ip link set "$dev" up
-        ip addr replace "${ir_tun}/30" dev "$dev"
-        sysctl -w net.ipv4.ip_forward=1 >/dev/null 2>&1 || true
-        if [[ "$mode" == "realip" ]]; then
-            sysctl -w net.ipv4.conf.all.rp_filter=2 >/dev/null 2>&1 || true
-            sysctl -w "net.ipv4.conf.${dev}.rp_filter=2" >/dev/null 2>&1 || true
-        fi
-        iptables -I INPUT 1 -s "$ip_fo" -p gre -m comment --comment "$tag" -j ACCEPT 2>/dev/null || true
-        iptables -I FORWARD 1 -i "$dev" -m comment --comment "$tag" -j ACCEPT 2>/dev/null || true
-        iptables -I FORWARD 1 -o "$dev" -m comment --comment "$tag" -j ACCEPT 2>/dev/null || true
+        ip addr add "${ir_tun}/30" dev "$dev"
+        sysctl -w net.ipv4.ip_forward=1 >/dev/null
     else
-        bind_ip=$(get_bind_ip_for "$ip_ir" "$ip_fo")
-        echo -e "${CYAN}  [*] Starting FOREIGN GRE ${dev} (${fo_tun}/30 ➔ ${ip_ir})...${RESET}"
-        if ! ip tunnel add "$dev" mode gre local "$bind_ip" remote "$ip_ir" ttl 255; then
+        echo -e "${CYAN}  [*] Running config for FOREIGN server (${dev} • ${fo_tun}/30)...${RESET}"
+        if ! ip tunnel add "$dev" mode gre local "$ip_fo" remote "$ip_ir" ttl 255; then
             echo -e "${RED}  ✗ خطا در ساخت ${dev}! بررسی کن تانل دیگری دقیقاً با همین IP ایران (${ip_ir}) وجود نداشته باشد.${RESET}"
             return 1
         fi
         ip link set "$dev" up
-        ip addr replace "${fo_tun}/30" dev "$dev"
-        iptables -I INPUT 1 -s "$ip_ir" -p gre -m comment --comment "$tag" -j ACCEPT 2>/dev/null || true
-        iptables -I FORWARD 1 -i "$dev" -m comment --comment "$tag" -j ACCEPT 2>/dev/null || true
-        iptables -I FORWARD 1 -o "$dev" -m comment --comment "$tag" -j ACCEPT 2>/dev/null || true
-
-        # Drop external ICMP while keeping internal tunnel ping working
-        iptables -C INPUT ! -i neco-+ -p icmp -m comment --comment "neco-icmp-drop" -j DROP 2>/dev/null || \
-            iptables -A INPUT ! -i neco-+ -p icmp -m comment --comment "neco-icmp-drop" -j DROP
+        ip addr add "${fo_tun}/30" dev "$dev"
+        iptables -C INPUT --proto icmp -j DROP 2>/dev/null || iptables -A INPUT --proto icmp -j DROP
 
         if [[ "$mode" == "realip" ]]; then
             sysctl -w net.ipv4.conf.all.rp_filter=2 >/dev/null 2>&1 || true
@@ -288,25 +265,23 @@ rebuild_nat() {
     local has_iran=0 has_foreign=0
     local id role ip_ir ip_fo ports mode _extra
 
-    # Pass 1: Bypass GRE transport packets FIRST
     while IFS='|' read -r id role ip_ir ip_fo ports mode _extra; do
         [[ -z "$id" || "$id" == \#* ]] && continue
         if [[ "$role" == "iran" ]]; then
             has_iran=1
-            iptables -t nat -I PREROUTING 1 -s "$ip_fo" -p gre -m comment --comment "neco-nat-bypass-${id}" -j RETURN
         else
             has_foreign=1
         fi
     done < "$CONF_FILE"
 
     if [[ "$has_foreign" == "0" ]]; then
-        del_rules_by_tag "neco-icmp-drop" "exact"
+        iptables -D INPUT --proto icmp -j DROP 2>/dev/null || true
     fi
 
     if [[ "$has_iran" == "1" ]]; then
-        sysctl -w net.ipv4.ip_forward=1 >/dev/null 2>&1 || true
+        sysctl -w net.ipv4.ip_forward=1 >/dev/null
 
-        # Pass 2: Manual port forwarding ONLY (TCP + UDP)
+        # Manual port forwarding (TCP + UDP)
         while IFS='|' read -r id role ip_ir ip_fo ports mode _extra; do
             [[ -z "$id" || "$id" == \#* || "$role" != "iran" ]] && continue
             valid_ports_spec "$ports" || continue
@@ -315,17 +290,19 @@ rebuild_nat() {
             IFS=',' read -ra arr <<< "${ports// /}"
             for p in "${arr[@]}"; do
                 [[ -z "$p" ]] && continue
-                iptables -t nat -A PREROUTING ! -i neco-+ -p tcp --dport "$p" -m comment --comment "neco-nat-dnat-${id}" -j DNAT --to-destination "$fo_tun"
-                iptables -t nat -A PREROUTING ! -i neco-+ -p udp --dport "$p" -m comment --comment "neco-nat-dnat-${id}" -j DNAT --to-destination "$fo_tun"
+                iptables -t nat -A PREROUTING -p tcp --dport "$p" -m comment --comment "neco-nat-dnat-${id}" -j DNAT --to-destination "$fo_tun"
+                iptables -t nat -A PREROUTING -p udp --dport "$p" -m comment --comment "neco-nat-dnat-${id}" -j DNAT --to-destination "$fo_tun"
             done
         done < "$CONF_FILE"
 
-        # Pass 3: Scoped MASQUERADE per tunnel when mode=masquerade
+        # SNAT per tunnel when mode=snat (Real-IP skips SNAT)
         while IFS='|' read -r id role ip_ir ip_fo ports mode _extra; do
             [[ -z "$id" || "$id" == \#* || "$role" != "iran" ]] && continue
             mode=$(normalize_mode "$mode" "${_extra:-}")
-            if [[ "$mode" == "masquerade" ]]; then
-                iptables -t nat -A POSTROUTING -o "neco-${id}" -m comment --comment "neco-nat-masq-${id}" -j MASQUERADE
+            if [[ "$mode" == "snat" ]]; then
+                local ir_tun
+                ir_tun="$(get_subnet "$id").2"
+                iptables -t nat -A POSTROUTING -o "neco-${id}" -m comment --comment "neco-nat-snat-${id}" -j SNAT --to-source "$ir_tun"
             fi
         done < "$CONF_FILE"
     fi
@@ -364,7 +341,7 @@ EOT
 # ───────── Quick Auto-Join CLI Mode (--quick) ─────────
 
 run_quick_mode() {
-    local q_id="" q_role="" q_ir="" q_fo="" q_ports="" q_mode="masquerade" q_force=0
+    local q_id="" q_role="" q_ir="" q_fo="" q_ports="" q_mode="snat" q_force=0
 
     while [[ $# -gt 0 ]]; do
         case "$1" in
@@ -388,7 +365,7 @@ run_quick_mode() {
     if [[ -z "$q_ir" || -z "$q_fo" ]]; then
         echo -e "${RED}  ✗ Both --iran and --foreign IPs are required.${RESET}"; exit 1
     fi
-    [[ "$q_mode" != "realip" ]] && q_mode="masquerade"
+    [[ "$q_mode" != "realip" ]] && q_mode="snat"
 
     if [[ "$q_role" == "iran" ]]; then
         if ! valid_ports_spec "$q_ports"; then
@@ -436,7 +413,7 @@ run_quick_mode() {
     if ping -c 3 -W 2 "$peer_tun"; then
         echo -e "\n${GREEN}${BOLD}  ✓ اتصال بین ایران و خارج کاملاً برقرار است!${RESET}"
     else
-        echo -e "\n${YELLOW}  [!] تانل ساخته شد ولی هنوز پاسخ پینگ نیامد (مطمئن شو سمت مقابل فعال و GRE در فایروال باز است).${RESET}"
+        echo -e "\n${YELLOW}  [!] تانل ساخته شد ولی پاسخ پینگ نیامد (اگر از ایران به خارج پینگ می‌گیری، به خاطر قانون DROP روی ICMP خارج طبیعی است؛ از سمت خارج به ایران تست کن).${RESET}"
     fi
     echo -e "${DIM}  برای مدیریت بعدی فقط دستور neco-gre را بزن.${RESET}"
     exit 0
@@ -506,10 +483,10 @@ add_tunnel() {
 
     echo ""
     echo -e "  ${BOLD}5) فوروارد مود (Forward Mode):${RESET}"
-    echo -e "   ${GREEN}${BOLD}1${RESET} ▸ ${BOLD}Masquerade${RESET} ${DIM}• پیش‌فرض (ساده و پایدار)${RESET}"
-    echo -e "   ${CYAN}${BOLD}2${RESET} ▸ ${BOLD}Real IP${RESET}    ${DIM}• حفظ آی‌پی واقعی کاربر (سازگار با چند ایران به یک خارج)${RESET}"
+    echo -e "   ${GREEN}${BOLD}1${RESET} ▸ ${BOLD}SNAT${RESET}    ${DIM}• پیش‌فرض (سریع و پایدار با IP تانل 10.214.${TUN_ID}.2)${RESET}"
+    echo -e "   ${CYAN}${BOLD}2${RESET} ▸ ${BOLD}Real IP${RESET} ${DIM}• حفظ آی‌پی واقعی کاربر (سازگار با چند ایران به یک خارج)${RESET}"
     read -r -p "  Select [1-2, default: 1]: " M_OPT
-    local MODE="masquerade"
+    local MODE="snat"
     [[ "$M_OPT" == "2" ]] && MODE="realip"
 
     local PORTS="-"
@@ -589,7 +566,7 @@ bulk_update() {
 
     echo -e "   ${CYAN}${BOLD}1${RESET} ▸ ${BOLD}Change IRAN IP (All)${RESET}      ${DIM}• تغییر IP سرور ایران روی همه تانل‌ها${RESET}"
     echo -e "   ${YELLOW}${BOLD}2${RESET} ▸ ${BOLD}Change FOREIGN IP (All)${RESET}   ${DIM}• تغییر IP سرور خارج روی همه تانل‌ها${RESET}"
-    echo -e "   ${GREEN}${BOLD}3${RESET} ▸ ${BOLD}Change Forward Mode (All)${RESET} ${DIM}• تغییر دسته‌ای masquerade / realip${RESET}"
+    echo -e "   ${GREEN}${BOLD}3${RESET} ▸ ${BOLD}Change Forward Mode (All)${RESET} ${DIM}• تغییر دسته‌ای snat / realip${RESET}"
     echo -e "   ${BLUE}${BOLD}4${RESET} ▸ ${BOLD}Rebuild All Tunnels${RESET}        ${DIM}• ری‌استارت و اعمال مجدد همه تانل‌ها${RESET}"
     echo -e "   ${DIM}${BOLD}0${RESET} ▸ ${DIM}Back${RESET}"
     read -r -p "  Select [0-4]: " B_OPT
@@ -609,9 +586,9 @@ bulk_update() {
             show_cmds=1
             ;;
         3)
-            echo -e "   ${GREEN}1${RESET} ▸ masquerade   ${CYAN}2${RESET} ▸ realip"
+            echo -e "   ${GREEN}1${RESET} ▸ snat   ${CYAN}2${RESET} ▸ realip"
             read -r -p "  New Forward Mode [1-2]: " NM_OPT
-            [[ "$NM_OPT" == "1" ]] && new_val="masquerade"
+            [[ "$NM_OPT" == "1" ]] && new_val="snat"
             [[ "$NM_OPT" == "2" ]] && new_val="realip"
             [[ -z "$new_val" ]] && return
             show_cmds=1
@@ -674,7 +651,7 @@ edit_single_tunnel() {
     echo ""
     read -r -p "  New IRAN IP [current: ${ip_ir}]: " n_ir
     read -r -p "  New FOREIGN IP [current: ${ip_fo}]: " n_fo
-    echo -e "   ${GREEN}1${RESET} ▸ masquerade   ${CYAN}2${RESET} ▸ realip   ${DIM}(Enter = بدون تغییر: ${mode})${RESET}"
+    echo -e "   ${GREEN}1${RESET} ▸ snat   ${CYAN}2${RESET} ▸ realip   ${DIM}(Enter = بدون تغییر: ${mode})${RESET}"
     read -r -p "  Forward Mode: " n_m
     local n_ports="$ports"
     if [[ "$role" == "iran" ]]; then
@@ -689,7 +666,7 @@ edit_single_tunnel() {
 
     ip_ir=$(sanitize "${n_ir:-$ip_ir}")
     ip_fo=$(sanitize "${n_fo:-$ip_fo}")
-    [[ "$n_m" == "1" ]] && mode="masquerade"
+    [[ "$n_m" == "1" ]] && mode="snat"
     [[ "$n_m" == "2" ]] && mode="realip"
 
     save_tunnel_row "$id" "$role" "$ip_ir" "$ip_fo" "$n_ports" "$mode"
@@ -714,7 +691,12 @@ test_tunnel() {
     [[ "$role" == "foreign" ]] && peer_ip="${subnet}.2"
 
     echo -e "${CYAN}  [*] Pinging ${peer_ip} via neco-${TID}...${RESET}"
-    ping -c 3 -W 2 "$peer_ip" && echo -e "\n${GREEN}${BOLD}  ✓ اتصال برقرار است!${RESET}" || echo -e "\n${RED}${BOLD}  ✗ پاسخی دریافت نشد.${RESET}"
+    if ping -c 3 -W 2 "$peer_ip"; then
+        echo -e "\n${GREEN}${BOLD}  ✓ اتصال برقرار است!${RESET}"
+    else
+        echo -e "\n${RED}${BOLD}  ✗ پاسخی دریافت نشد.${RESET}"
+        [[ "$role" == "iran" ]] && echo -e "${YELLOW}  نکته: چون روی سرور خارج قانون DROP برای ICMP فعال است، برای تست از سمت خارج به ایران پینگ بگیر.${RESET}"
+    fi
     pause_enter
 }
 
